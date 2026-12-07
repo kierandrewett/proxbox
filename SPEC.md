@@ -58,25 +58,19 @@ are reaped, and an AI agent can do the same through MCP.
 
 ```mermaid
 flowchart LR
-  CLI["proxbox CLI"] -- "HTTPS + Proxmox API token" --> D1
-  AI["AI agent"] --> GW["MCP client or gateway"] -- "MCP over HTTPS" --> D1
-  subgraph cluster["Proxmox cluster (or one standalone node)"]
-    subgraph n1["node A"]
-      D1["proxbox serve"]
-      P1["Proxmox API"]
-      B1["box"]
-    end
-    subgraph n2["node B"]
-      D2["proxbox serve"]
-      B2["box"]
-    end
-    FS[("/etc/pve: users, tokens, pools,<br/>cluster CA, node certs, members,<br/>container configs, SDN")]
+  CLI["proxbox CLI"] -- "HTTPS, user token" --> F1
+  AI["AI agent via MCP gateway"] -- "MCP over HTTPS" --> F1
+  subgraph A["node A"]
+    F1["front<br/>user proxbox"] -- "socketpair" --> W1["worker<br/>root, service token"]
+    F1 -- "check user token" --> P1["Proxmox API<br/>+ /etc/pve"]
+    W1 -- "create, delete" --> P1
+    W1 -- "exec, files" --> B1["box"]
   end
-  D1 -- "proxbox service token" --> P1
-  D1 -- "mTLS with node certs" --> D2
-  D1 -- "attach, files" --> B1
-  D2 -- "attach, files" --> B2
-  P1 --- FS
+  subgraph B["node B"]
+    F2["front"] --> W2["worker"] --> B2["box"]
+  end
+  F1 -- "forward, mTLS" --> F2
+  P1 -. "/etc/pve shared<br/>in a cluster" .- B
 ```
 
 ### The service on a node
