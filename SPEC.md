@@ -88,8 +88,8 @@ file. There is no separate repair command.
 ### State
 
 - `boxes/ID.json` is the only source of truth for a box. Every change writes a
-  temporary file, syncs it and renames it over the old one, under a per-box lock
-  held by the server.
+  temporary file, syncs it, renames it over the old one and syncs the
+  directory, under a per-box lock held by the server.
 - `events.jsonl` is an append-only audit log. The server never reads it to decide
   anything, so a lost or partial line cannot change box state.
 - On start, the server reads every `boxes/*.json`, compares each with Proxmox by
