@@ -226,9 +226,10 @@ Licence: AGPL-3.0.
 
 ## Tech stack
 
-Rust 2024 (1.95 or later). `tokio`, `axum`, `reqwest`, `tokio-tungstenite`,
-`rustls`, `clap`, `serde`, `nix` for namespaces and ptys. MCP via the official
-Rust SDK (`rmcp`), to be confirmed in phase 5. Packaging with `cargo-deb`.
+Rust 2024 (1.88 or later). `tokio`, `axum`, `axum-server`, `reqwest`,
+`tokio-tungstenite`, `rustls` with the `aws-lc-rs` provider, `clap`, `serde`,
+`nix` for namespaces and ptys. MCP via the official Rust SDK (`rmcp`), to be
+confirmed in phase 5. Packaging with `cargo-deb`.
 Task runner: `just`.
 
 ## Commands
@@ -282,8 +283,8 @@ file over about 800 lines.
 
 | Phase | Delivers | Acceptance |
 | --- | --- | --- |
-| 1 | Workspace, Debian package, signed APT repo on GitHub Pages, `serve` with token auth, `init`, `create`, `list`, `delete`, CLI `login` | `apt install proxbox` on a test node from the published repo; create and delete a box from another machine |
-| 2 | Worker process, `exec`, `push`, `pull` | Exec returns exit codes; a 100 MB push and pull match checksums |
+| 1 | Workspace, Debian package, signed APT repo on GitHub Pages, `serve` with the front and worker split and token auth, `init`, `create`, `list`, `delete`, CLI `login` | `apt install proxbox` on a test node from the published repo; create and delete a box from another machine |
+| 2 | `exec`, `push`, `pull` in the worker | Exec returns exit codes; a 100 MB push and pull match checksums |
 | 3 | Leases, reaper, `sweep`, `--keep`, `--ttl`, quotas, firewall group | An idle box is reaped; a box with an open exec is not; a box cannot reach the node |
 | 4 | Forwarding between nodes, placement | On a two-node cluster, exec through node A into a box on node B |
 | 5 | MCP at `/mcp` and `proxbox mcp` | An AI agent creates, execs in and deletes a box through an MCP client |
@@ -310,16 +311,18 @@ Single-node mode depends only on the checked items. If a clustered
 assumption fails, proxbox stays node-scoped: the CLI holds one context per
 node, and forwarding between nodes is dropped.
 
+## Decisions
+
+- Name: `proxbox`.
+- Listen port: 8009. Nothing else on a Proxmox VE node uses it by default.
+- Cluster settings and the service token live in `/etc/pve/priv/proxbox/`.
+  The cluster filesystem accepts files there (checked on a test node); only
+  root can read them.
+- PID 1 of a box is the image's own `sleep infinity`, set as the container
+  entrypoint. Images must contain `sleep`; a host-provided init would put
+  proxbox files in the box.
+
 ## Open questions
 
-1. Name: `proxbox` is free on crates.io, but an unrelated NetBox plugin uses
-   the same name. Keep it or pick another?
-2. PID 1 for images with no init: use the image's own long-running command, or
-   bind-mount a tiny static init from the host read-only. To verify in phase 1.
-3. Quota settings live cluster-wide: check whether the cluster filesystem
-   accepts a `proxbox.cfg`, else keep them in the role and pool. To verify in
-   phase 1.
-4. Listen port: a fixed default next to the Proxmox ports, to be checked for
-   conflicts.
-5. Persistent `/work` volume per box or per project: now or later.
-6. A two-node test cluster for phase 4.
+1. Persistent `/work` volume per box or per project: now or later.
+2. A two-node test cluster for phase 4.
