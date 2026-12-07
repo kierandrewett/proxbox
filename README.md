@@ -78,8 +78,11 @@ proxbox delete build
 ```
 
 `login` shows the node certificate's SHA-256 fingerprint for you to compare
-with the one in the Proxmox web UI, then saves it. In scripts, set
-`PROXBOX_URL`, `PROXBOX_TOKEN` and optionally `PROXBOX_FINGERPRINT` instead.
+with the one in the Proxmox web UI, then saves it. From then on the CLI
+trusts that exact certificate, or a certificate for the same host name that a
+public CA signed, so a node that renews an ACME certificate keeps working. In
+scripts, set `PROXBOX_URL`, `PROXBOX_TOKEN` and optionally
+`PROXBOX_FINGERPRINT` instead.
 
 ## Build
 
