@@ -246,27 +246,43 @@ fn ensure_network(settings: &Settings, net: &Subnet, dns: Ipv4Addr) -> anyhow::R
     Ok(changed || left_pending)
 }
 
-/// One SDN zone or VNet with changes that are not applied yet.
+/// One SDN object with changes that are not applied yet.
 struct Pending {
     what: String,
     ours: bool,
 }
 
+/// Every pending SDN zone, VNet, subnet and controller: applying SDN config
+/// would apply all of them.
 fn pending_sdn(settings: &Settings) -> anyhow::Result<Vec<Pending>> {
     let mut pending = Vec::new();
-    for (path, key, ours) in
-        [("/cluster/sdn/zones", "zone", &settings.zone), ("/cluster/sdn/vnets", "vnet", &settings.vnet)]
-    {
-        let items = pvesh(&["get", path, "--pending", "1"])?;
-        for item in items.as_array().into_iter().flatten() {
-            if item.get("state").and_then(Value::as_str).is_none() {
-                continue;
-            }
-            let id = item.get(key).and_then(Value::as_str).unwrap_or("?");
-            pending.push(Pending { what: format!("{key} {id}"), ours: id == ours.as_str() });
-        }
+    collect_pending(&mut pending, "/cluster/sdn/zones", "zone", |id| id == settings.zone)?;
+    let vnets = collect_pending(&mut pending, "/cluster/sdn/vnets", "vnet", |id| id == settings.vnet)?;
+    for vnet in vnets.as_array().into_iter().flatten().filter_map(|v| v.get("vnet").and_then(Value::as_str)) {
+        // Every subnet of proxbox's own VNet is proxbox's.
+        let path = format!("/cluster/sdn/vnets/{vnet}/subnets");
+        collect_pending(&mut pending, &path, "subnet", |_| vnet == settings.vnet)?;
     }
+    collect_pending(&mut pending, "/cluster/sdn/controllers", "controller", |_| false)?;
     Ok(pending)
+}
+
+/// Adds the pending entries of one SDN list to `pending` and returns the list.
+fn collect_pending(
+    pending: &mut Vec<Pending>,
+    path: &str,
+    key: &str,
+    is_ours: impl Fn(&str) -> bool,
+) -> anyhow::Result<Value> {
+    let items = pvesh(&["get", path, "--pending", "1"])?;
+    for item in items.as_array().into_iter().flatten() {
+        if item.get("state").and_then(Value::as_str).is_none() {
+            continue;
+        }
+        let id = item.get(key).and_then(Value::as_str).unwrap_or("?");
+        pending.push(Pending { what: format!("{key} {id}"), ours: is_ours(id) });
+    }
+    Ok(items)
 }
 
 /// Applying SDN config applies every pending change in the cluster. Refuse
