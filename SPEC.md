@@ -85,6 +85,18 @@ Any failure leaves the state file at the last completed step. `proxbox create`
 retries are idempotent on the request ID, and the server resumes from the state
 file. There is no separate repair command.
 
+### State
+
+- `boxes/ID.json` is the only source of truth for a box. Every change writes a
+  temporary file, syncs it and renames it over the old one, under a per-box lock
+  held by the server.
+- `events.jsonl` is an append-only audit log. The server never reads it to decide
+  anything, so a lost or partial line cannot change box state.
+- On start, the server reads every `boxes/*.json`, compares each with Proxmox by
+  VMID and proxbox metadata, and resumes any box left in `creating` or
+  `deleting`. A Proxmox container with proxbox metadata but no state file is
+  reported, never adopted or deleted automatically.
+
 ### Helper contract
 
 The helper listens on a root-owned unix socket that only `proxbox` can open. It
