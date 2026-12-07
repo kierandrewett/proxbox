@@ -60,13 +60,14 @@ pub fn run(args: &InitArgs) -> anyhow::Result<()> {
     ensure_service_user()?;
     ensure_service_token()?;
     let network_changed = ensure_network(&settings, &net, args.dns)?;
-    let acl_paths = [
+    let mut acl_paths = vec![
         format!("/pool/{POOL}"),
         format!("/storage/{}", settings.rootfs_storage),
         format!("/storage/{}", settings.image_storage),
         format!("/sdn/zones/{}", settings.zone),
         "/nodes".to_owned(),
     ];
+    acl_paths.dedup();
     for path in &acl_paths {
         pvesh(&["set", "/access/acl", "--path", path, "--roles", SERVICE_ROLE, "--users", SERVICE_USER_ID])?;
     }
@@ -114,6 +115,9 @@ fn check_prerequisites() -> anyhow::Result<()> {
 }
 
 /// Runs `pvesh` with JSON output.
+///
+/// For calls that start a worker task, `pvesh` waits for the task, prints its
+/// log, and prints the result (the task ID) on the last line.
 fn pvesh(args: &[&str]) -> anyhow::Result<Value> {
     let output =
         Command::new("pvesh").args(args).args(["--output-format", "json"]).output().context("cannot run pvesh")?;
@@ -125,7 +129,11 @@ fn pvesh(args: &[&str]) -> anyhow::Result<Value> {
     if text.is_empty() {
         return Ok(Value::Null);
     }
-    Ok(serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned())))
+    if let Ok(value) = serde_json::from_str(text) {
+        return Ok(value);
+    }
+    let last = text.lines().last().unwrap_or_default();
+    serde_json::from_str(last).with_context(|| format!("pvesh {} printed no JSON result", args.join(" ")))
 }
 
 /// True when `list` (a `pvesh get` array) has an entry whose `key` is `id`.
@@ -252,37 +260,53 @@ struct Pending {
     ours: bool,
 }
 
-/// Every pending SDN zone, VNet, subnet and controller: applying SDN config
-/// would apply all of them.
+/// Every pending SDN change. Applying SDN config applies controllers, zones,
+/// VNets, subnets, fabrics, route maps and prefix lists; IPAM and DNS
+/// settings have no pending state and are not part of an apply.
 fn pending_sdn(settings: &Settings) -> anyhow::Result<Vec<Pending>> {
     let mut pending = Vec::new();
     collect_pending(&mut pending, "/cluster/sdn/zones", "zone", |id| id == settings.zone)?;
+    // With --pending, Proxmox lists every VNet, changed or not.
     let vnets = collect_pending(&mut pending, "/cluster/sdn/vnets", "vnet", |id| id == settings.vnet)?;
     for vnet in vnets.as_array().into_iter().flatten().filter_map(|v| v.get("vnet").and_then(Value::as_str)) {
         // Every subnet of proxbox's own VNet is proxbox's.
         let path = format!("/cluster/sdn/vnets/{vnet}/subnets");
         collect_pending(&mut pending, &path, "subnet", |_| vnet == settings.vnet)?;
     }
-    collect_pending(&mut pending, "/cluster/sdn/controllers", "controller", |_| false)?;
+    for (path, key) in [
+        ("/cluster/sdn/controllers", "controller"),
+        ("/cluster/sdn/fabrics/all", "id"),
+        ("/cluster/sdn/route-maps/entries", "route-map-id"),
+        ("/cluster/sdn/prefix-lists", "id"),
+    ] {
+        collect_pending(&mut pending, path, key, |_| false)?;
+    }
     Ok(pending)
 }
 
-/// Adds the pending entries of one SDN list to `pending` and returns the list.
+/// Adds every entry with a pending `state` in one SDN listing to `pending`
+/// and returns the listing. Listings differ in shape (a list, or an object of
+/// lists), so entries are found at any depth.
 fn collect_pending(
     pending: &mut Vec<Pending>,
     path: &str,
     key: &str,
     is_ours: impl Fn(&str) -> bool,
 ) -> anyhow::Result<Value> {
-    let items = pvesh(&["get", path, "--pending", "1"])?;
-    for item in items.as_array().into_iter().flatten() {
-        if item.get("state").and_then(Value::as_str).is_none() {
-            continue;
+    fn walk(value: &Value, key: &str, is_ours: &dyn Fn(&str) -> bool, pending: &mut Vec<Pending>) {
+        match value {
+            Value::Array(items) => items.iter().for_each(|item| walk(item, key, is_ours, pending)),
+            Value::Object(map) if map.get("state").and_then(Value::as_str).is_some() => {
+                let id = map.get(key).and_then(Value::as_str).unwrap_or("?");
+                pending.push(Pending { what: format!("{key} {id}"), ours: is_ours(id) });
+            }
+            Value::Object(map) => map.values().for_each(|v| walk(v, key, is_ours, pending)),
+            _ => {}
         }
-        let id = item.get(key).and_then(Value::as_str).unwrap_or("?");
-        pending.push(Pending { what: format!("{key} {id}"), ours: is_ours(id) });
     }
-    Ok(items)
+    let listing = pvesh(&["get", path, "--pending", "1"])?;
+    walk(&listing, key, &is_ours, pending);
+    Ok(listing)
 }
 
 /// Applying SDN config applies every pending change in the cluster. Refuse
