@@ -23,6 +23,7 @@ export PATH="/usr/local/bin:/usr/bin:/bin:$PATH"
 : "${E2E_URL:?set E2E_URL to the node URL, for example https://node1.example.com:8009}"
 DEB="${E2E_DEB:-$(ls -t target/debian/proxbox_*_amd64.deb 2>/dev/null | head -1)}"
 [ -f "$DEB" ] || { echo "no package; run just deb or set E2E_DEB" >&2; exit 2; }
+DEB="$(realpath "$DEB")"
 
 RUN="$(date -u +%Y%m%dT%H%M%SZ)"
 OUT="e2e-results/$RUN"
@@ -46,7 +47,7 @@ log "run $RUN, package $(basename "$DEB"), node $E2E_URL"
 sha256sum "$DEB" | tee -a "$LOG"
 
 # The CLI under test is the one in the package.
-(cd "$WORK" && ar x "$(realpath "$OLDPWD/$DEB")" && tar -xf data.tar.* ./usr/bin/proxbox)
+(cd "$WORK" && ar x "$DEB" && tar -xf data.tar.* ./usr/bin/proxbox)
 CLI="$WORK/usr/bin/proxbox"
 "$CLI" --version | tee -a "$LOG"
 
