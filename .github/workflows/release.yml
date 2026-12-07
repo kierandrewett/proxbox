@@ -38,7 +38,7 @@ jobs:
           [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME does not match version $version"; exit 1; }
       - run: cargo build --release --locked -p proxbox
       - run: cargo deb --locked --no-build -p proxbox
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: deb
           path: target/debian/*.deb
@@ -50,7 +50,7 @@ jobs:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: deb
           path: new
@@ -94,8 +94,8 @@ jobs:
           gpg --batch --yes --local-user "$key" --detach-sign --armor -o dists/trixie/Release.gpg dists/trixie/Release
           gpg --batch --export "$key" > proxbox.gpg
           gpg --batch --export --armor "$key" > proxbox.asc
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: repo
       - id: deploy
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
