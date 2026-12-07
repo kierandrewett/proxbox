@@ -1,6 +1,7 @@
 # Spec: proxbox
 
-Status: draft for review. Nothing is implemented yet.
+Status: phase 1 is done and released as 0.1.1 (install, `init`, `login`,
+`create`, `list`, `delete`). Phases 2 to 6 are not started.
 
 ## Objective
 
@@ -136,8 +137,15 @@ continues from its current state.
    the cluster resource list.
 2. Ensures the image is cached on that node with Proxmox `oci-registry-pull`.
 3. The worker creates the container with the service token, in the `proxbox`
-   pool on the proxbox network, with caps, tag and description.
-4. Starts it and waits for Proxmox to report it running.
+   pool on the proxbox network, with caps and description, untagged and
+   stopped. Proxmox checks tag changes against the container path only, so
+   the tag is set next, once pool permissions reach the container.
+4. Starts it and waits for Proxmox to report it running. If tagging or
+   starting fails, the worker removes the container.
+
+Status and name always come from the container (`status/current` and its
+config). `/cluster/resources` is a cache refreshed every few seconds and is
+used only to find boxes.
 
 ### Exec, files and shell
 
