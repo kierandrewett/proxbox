@@ -279,6 +279,27 @@ file over about 800 lines.
 | 5 | MCP at `/mcp` and `proxbox mcp` | An AI agent creates, execs in and deletes a box through an MCP client |
 | 6 | `shell` with reattach | A shell survives a client reconnect |
 
+## Assumptions
+
+Checked on a standalone Proxmox VE 9.3.1 node:
+
+- The storage API has `oci-registry-pull`.
+- The container API has no exec or file endpoint; only lifecycle, config,
+  snapshots, firewall and console proxies.
+- `/etc/pve` holds the cluster CA, the node certificate and a member list,
+  even on a node that is not in a cluster.
+- SDN simple zones with dnsmasq DHCP and Proxmox IPAM are available.
+
+From Proxmox documentation, not yet tested on a cluster (phase 4 verifies):
+
+- `/etc/pve` and every container config replicate to all cluster nodes.
+- Each node certificate is signed by the shared cluster CA.
+- The cluster member list gives each node's name and address.
+
+Single-node mode depends only on the checked items. If a clustered
+assumption fails, proxbox stays node-scoped: the CLI holds one context per
+node, and forwarding between nodes is dropped.
+
 ## Open questions
 
 1. Name: `proxbox` is free on crates.io, but an unrelated NetBox plugin uses
