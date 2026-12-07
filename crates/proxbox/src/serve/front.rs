@@ -1,0 +1,221 @@
+//! The network-facing half of `proxbox serve`. It runs as the `proxbox`
+//! user, checks each caller's Proxmox API token, reads with the caller's own
+//! token, and asks the worker for every change.
+
+use std::net::SocketAddr;
+use std::os::fd::FromRawFd;
+
+use anyhow::{Context, bail};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use axum_server::tls_rustls::RustlsConfig;
+use proxbox_api::pve::{Pve, Resource};
+use proxbox_api::types::{API_VERSION, BoxInfo, CreateRequest, ErrorBody, POOL, WhoAmI};
+use serde_json::json;
+
+use super::FRONT_FD;
+use super::ipc::{self, ErrorKind, FrontInit, WorkerClient, WorkerOp, WorkerReply};
+use super::worker::{box_info, meta_of};
+use crate::paths;
+
+/// Privileges on `/pool/proxbox` that every box command needs. They make up
+/// the `ProxboxUser` role that `proxbox init` creates.
+const USER_PRIVILEGES: [&str; 3] = ["VM.Audit", "VM.Console", "Pool.Audit"];
+
+#[derive(Clone)]
+struct AppState {
+    worker: WorkerClient,
+    pve: Pve,
+    node: String,
+}
+
+pub async fn run() -> anyhow::Result<()> {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        bail!("the front must not run as root; start `proxbox serve` instead");
+    }
+    // SAFETY: the worker starts the front with its socket on FRONT_FD and
+    // nothing else in this process owns that descriptor.
+    let socket = unsafe { std::os::unix::net::UnixStream::from_raw_fd(FRONT_FD) };
+    socket.set_nonblocking(true)?;
+    let (mut reader, writer) = ipc::split(tokio::net::UnixStream::from_std(socket)?);
+    let init: FrontInit = ipc::read_line(&mut reader).await?.context("the worker sent no settings")?;
+    let worker = WorkerClient::start(reader, writer);
+
+    let _ = (*proxbox_api::tls::provider()).clone().install_default();
+    let pve = Pve::connect(paths::PVE_API, &init.pve_fingerprint, String::new())?;
+    let addr: SocketAddr = init
+        .settings
+        .listen
+        .parse()
+        .with_context(|| format!("listen address {:?} is not valid", init.settings.listen))?;
+    let tls = RustlsConfig::from_pem(init.tls_cert_pem.into_bytes(), init.tls_key_pem.into_bytes())
+        .await
+        .context("cannot load the node certificate")?;
+
+    let state = AppState { worker, pve, node: init.node };
+    let app = Router::new()
+        .route("/api/v1/version", get(version))
+        .route("/api/v1/whoami", get(whoami))
+        .route("/api/v1/boxes", get(list).post(create))
+        .route("/api/v1/boxes/{key}", axum::routing::delete(delete))
+        .with_state(state);
+
+    eprintln!("[front] listening on {addr}");
+    axum_server::bind_rustls(addr, tls).serve(app.into_make_service()).await.context("the HTTPS listener failed")?;
+    Ok(())
+}
+
+/// An error with the HTTP status the client sees.
+struct ApiError(StatusCode, String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(ErrorBody { error: self.1 })).into_response()
+    }
+}
+
+impl From<proxbox_api::pve::PveError> for ApiError {
+    fn from(e: proxbox_api::pve::PveError) -> Self {
+        Self(StatusCode::BAD_GATEWAY, e.to_string())
+    }
+}
+
+impl From<ipc::WorkerError> for ApiError {
+    fn from(e: ipc::WorkerError) -> Self {
+        let status = match e.kind {
+            ErrorKind::Invalid => StatusCode::BAD_REQUEST,
+            ErrorKind::NotFound => StatusCode::NOT_FOUND,
+            ErrorKind::Failed => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Self(status, e.message)
+    }
+}
+
+/// A caller whose token Proxmox accepted.
+struct Caller {
+    token_id: String,
+    pve: Pve,
+    privileges: Vec<String>,
+}
+
+impl Caller {
+    fn require_user_role(&self) -> Result<(), ApiError> {
+        let missing: Vec<&str> =
+            USER_PRIVILEGES.into_iter().filter(|p| !self.privileges.iter().any(|have| have == p)).collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(ApiError(
+            StatusCode::FORBIDDEN,
+            format!(
+                "token {} lacks {} on /pool/{POOL}; grant it the ProxboxUser role there",
+                self.token_id,
+                missing.join(", ")
+            ),
+        ))
+    }
+}
+
+/// Checks the caller's Proxmox API token by asking the local Proxmox API for
+/// the token's own privileges.
+async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Caller, ApiError> {
+    let unauthorised = |m: &str| ApiError(StatusCode::UNAUTHORIZED, m.to_owned());
+    let header = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| unauthorised("send a Proxmox API token: Authorization: PVEAPIToken=USER@REALM!NAME=SECRET"))?;
+    let token =
+        header.strip_prefix("PVEAPIToken=").ok_or_else(|| unauthorised("only Proxmox API tokens are accepted"))?;
+    let (token_id, secret) = token.rsplit_once('=').ok_or_else(|| unauthorised("malformed API token"))?;
+    let well_formed = token_id.contains('@')
+        && token_id.contains('!')
+        && !secret.is_empty()
+        && !token.chars().any(|c| c.is_whitespace() || c.is_control());
+    if !well_formed {
+        return Err(unauthorised("malformed API token"));
+    }
+    let pve = state.pve.with_authorization(header.to_owned());
+    let privileges = match pve.privileges(&format!("/pool/{POOL}")).await {
+        Ok(privileges) => privileges,
+        Err(e) if e.status() == Some(401) => return Err(unauthorised("Proxmox rejected the API token")),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(Caller { token_id: token_id.to_owned(), pve, privileges })
+}
+
+async fn version(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(json!({ "api": API_VERSION, "version": env!("CARGO_PKG_VERSION"), "node": state.node }))
+}
+
+async fn whoami(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<WhoAmI>, ApiError> {
+    let caller = authenticate(&state, &headers).await?;
+    let can_create = caller.require_user_role().is_ok();
+    Ok(Json(WhoAmI {
+        token_id: caller.token_id,
+        node: state.node,
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        can_create,
+    }))
+}
+
+/// The caller's boxes, read with the caller's own token.
+async fn owned_boxes(caller: &Caller) -> Result<Vec<BoxInfo>, ApiError> {
+    let mut boxes = Vec::new();
+    for resource in caller.pve.guests().await?.into_iter().filter(Resource::is_box) {
+        let (Some(node), Some(vmid)) = (&resource.node, resource.vmid) else { continue };
+        let config = match caller.pve.lxc_config(node, vmid).await {
+            Ok(config) => config,
+            // The box went away or the caller may not read it: not theirs to list.
+            Err(e) if matches!(e.status(), Some(403 | 404 | 500)) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if let Some(m) = meta_of(&config)
+            && m.owner == caller.token_id
+        {
+            boxes.push(box_info(&resource, &m));
+        }
+    }
+    boxes.sort_by_key(|b| b.created);
+    Ok(boxes)
+}
+
+async fn list(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Vec<BoxInfo>>, ApiError> {
+    let caller = authenticate(&state, &headers).await?;
+    caller.require_user_role()?;
+    Ok(Json(owned_boxes(&caller).await?))
+}
+
+async fn create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<CreateRequest>,
+) -> Result<(StatusCode, Json<BoxInfo>), ApiError> {
+    let caller = authenticate(&state, &headers).await?;
+    caller.require_user_role()?;
+    match state.worker.call(WorkerOp::Create { owner: caller.token_id, request }).await? {
+        WorkerReply::Created(info) => Ok((StatusCode::CREATED, Json(info))),
+        other => Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("unexpected worker reply {other:?}"))),
+    }
+}
+
+async fn delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let caller = authenticate(&state, &headers).await?;
+    caller.require_user_role()?;
+    let boxes = owned_boxes(&caller).await?;
+    let matches: Vec<&BoxInfo> = boxes.iter().filter(|b| b.id == key || b.name == key).collect();
+    let target = match matches.as_slice() {
+        [one] => *one,
+        [] => return Err(ApiError(StatusCode::NOT_FOUND, format!("no box {key}"))),
+        _ => return Err(ApiError(StatusCode::CONFLICT, format!("{key} names more than one box; use the ID"))),
+    };
+    state.worker.call(WorkerOp::Delete { vmid: target.vmid }).await?;
+    Ok(StatusCode::NO_CONTENT)
+}

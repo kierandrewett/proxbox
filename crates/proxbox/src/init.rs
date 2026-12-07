@@ -1,0 +1,374 @@
+//! `proxbox init`: one-time cluster setup, run as root on any node.
+//!
+//! It uses `pvesh`, which root can run on a node without an API token. Every
+//! step checks what exists first, so running `init` again is safe.
+
+use std::net::Ipv4Addr;
+use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, bail};
+use proxbox_api::types::POOL;
+use serde_json::Value;
+
+use crate::paths;
+use crate::settings::Settings;
+
+const SERVICE_USER_ID: &str = "proxbox@pve";
+const SERVICE_TOKEN_NAME: &str = "service";
+const USER_ROLE: &str = "ProxboxUser";
+const SERVICE_ROLE: &str = "ProxboxService";
+const USER_PRIVILEGES: &str = "VM.Audit,VM.Console,Pool.Audit";
+const SERVICE_PRIVILEGES: &str = "VM.Allocate,VM.Audit,VM.Console,VM.PowerMgmt,VM.Config.CPU,VM.Config.Memory,\
+VM.Config.Disk,VM.Config.Network,VM.Config.Options,Datastore.AllocateSpace,Datastore.AllocateTemplate,\
+Datastore.Audit,SDN.Use,Pool.Audit,Sys.AccessNetwork,Sys.Audit";
+
+#[derive(Debug, clap::Args)]
+pub struct InitArgs {
+    /// Storage for box root disks.
+    #[arg(long, default_value = "local-lvm")]
+    rootfs_storage: String,
+    /// File-based storage for pulled OCI images.
+    #[arg(long, default_value = "local")]
+    image_storage: String,
+    /// IPv4 subnet for the box network, with NAT to the outside.
+    #[arg(long, default_value = "10.248.0.0/24")]
+    subnet: String,
+    /// DNS server that DHCP gives to boxes.
+    #[arg(long, default_value = "1.1.1.1")]
+    dns: Ipv4Addr,
+}
+
+pub fn run(args: &InitArgs) -> anyhow::Result<()> {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        bail!("proxbox init must run as root on a Proxmox VE node");
+    }
+    if !Path::new(paths::PVE_LOCAL).exists() {
+        bail!("{} is missing; run proxbox init on a Proxmox VE node", paths::PVE_LOCAL);
+    }
+    check_prerequisites()?;
+    let net = Subnet::parse(&args.subnet)?;
+    let mut settings = Settings::load()?;
+    settings.rootfs_storage.clone_from(&args.rootfs_storage);
+    settings.image_storage.clone_from(&args.image_storage);
+
+    ensure_pool()?;
+    ensure_role(USER_ROLE, USER_PRIVILEGES)?;
+    ensure_role(SERVICE_ROLE, SERVICE_PRIVILEGES)?;
+    ensure_service_user()?;
+    ensure_service_token()?;
+    let network_changed = ensure_network(&settings, &net, args.dns)?;
+    let acl_paths = [
+        format!("/pool/{POOL}"),
+        format!("/storage/{}", settings.rootfs_storage),
+        format!("/storage/{}", settings.image_storage),
+        format!("/sdn/zones/{}", settings.zone),
+        "/nodes".to_owned(),
+    ];
+    for path in &acl_paths {
+        pvesh(&["set", "/access/acl", "--path", path, "--roles", SERVICE_ROLE, "--users", SERVICE_USER_ID])?;
+    }
+    step(&format!("service permissions on {}", acl_paths.join(", ")));
+    if network_changed {
+        apply_sdn()?;
+    }
+
+    std::fs::create_dir_all(paths::CLUSTER_DIR).with_context(|| format!("cannot create {}", paths::CLUSTER_DIR))?;
+    std::fs::write(paths::CLUSTER_CONFIG, settings.to_toml())
+        .with_context(|| format!("cannot write {}", paths::CLUSTER_CONFIG))?;
+    step(&format!("settings in {}", paths::CLUSTER_CONFIG));
+
+    // Restart the local service so it reads the new settings. Other nodes
+    // pick up the token on their own; restart them after changing settings.
+    let _ = Command::new("systemctl").args(["try-restart", "proxbox.service"]).status();
+
+    println!();
+    println!("proxbox is set up. To let a user's API token use proxbox:");
+    println!("  pveum acl modify /pool/{POOL} --roles {USER_ROLE} --users USER@REALM --tokens 'USER@REALM!TOKEN'");
+    println!("Then, on their machine:");
+    println!("  proxbox login https://NODE:{}", proxbox_api::types::DEFAULT_PORT);
+    Ok(())
+}
+
+fn step(done: &str) {
+    println!("ok  {done}");
+}
+
+fn check_prerequisites() -> anyhow::Result<()> {
+    if !Path::new("/usr/bin/skopeo").exists() {
+        bail!("skopeo is missing; Proxmox needs it to pull OCI images: apt install skopeo");
+    }
+    if !Path::new("/usr/sbin/dnsmasq").exists() {
+        bail!(
+            "dnsmasq is missing; Proxmox SDN needs it for DHCP: \
+             apt install dnsmasq && systemctl disable --now dnsmasq"
+        );
+    }
+    let interfaces = std::fs::read_to_string("/etc/network/interfaces").unwrap_or_default();
+    if !interfaces.lines().any(|l| l.trim_start().starts_with("source /etc/network/interfaces.d/")) {
+        bail!("/etc/network/interfaces must contain `source /etc/network/interfaces.d/*` for Proxmox SDN");
+    }
+    Ok(())
+}
+
+/// Runs `pvesh` with JSON output.
+fn pvesh(args: &[&str]) -> anyhow::Result<Value> {
+    let output =
+        Command::new("pvesh").args(args).args(["--output-format", "json"]).output().context("cannot run pvesh")?;
+    if !output.status.success() {
+        bail!("pvesh {} failed: {}", args.join(" "), String::from_utf8_lossy(&output.stderr).trim());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let text = stdout.trim();
+    if text.is_empty() {
+        return Ok(Value::Null);
+    }
+    Ok(serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned())))
+}
+
+/// True when `list` (a `pvesh get` array) has an entry whose `key` is `id`.
+fn has_entry(list: &Value, key: &str, id: &str) -> bool {
+    list.as_array().is_some_and(|items| items.iter().any(|item| item.get(key).and_then(Value::as_str) == Some(id)))
+}
+
+fn ensure_pool() -> anyhow::Result<()> {
+    if !has_entry(&pvesh(&["get", "/pools"])?, "poolid", POOL) {
+        pvesh(&["create", "/pools", "--poolid", POOL, "--comment", "proxbox boxes"])?;
+    }
+    step(&format!("pool {POOL}"));
+    Ok(())
+}
+
+fn ensure_role(role: &str, privileges: &str) -> anyhow::Result<()> {
+    if has_entry(&pvesh(&["get", "/access/roles"])?, "roleid", role) {
+        pvesh(&["set", &format!("/access/roles/{role}"), "--privs", privileges])?;
+    } else {
+        pvesh(&["create", "/access/roles", "--roleid", role, "--privs", privileges])?;
+    }
+    step(&format!("role {role}"));
+    Ok(())
+}
+
+fn ensure_service_user() -> anyhow::Result<()> {
+    if !has_entry(&pvesh(&["get", "/access/users"])?, "userid", SERVICE_USER_ID) {
+        pvesh(&["create", "/access/users", "--userid", SERVICE_USER_ID, "--comment", "proxbox service account"])?;
+    }
+    step(&format!("user {SERVICE_USER_ID}"));
+    Ok(())
+}
+
+/// Creates the service token, or keeps it when both the token and its saved
+/// secret exist. A token without a saved secret is replaced, because Proxmox
+/// shows a secret only once.
+fn ensure_service_token() -> anyhow::Result<()> {
+    let tokens_path = format!("/access/users/{SERVICE_USER_ID}/token");
+    let token_path = format!("{tokens_path}/{SERVICE_TOKEN_NAME}");
+    let exists = has_entry(&pvesh(&["get", &tokens_path])?, "tokenid", SERVICE_TOKEN_NAME);
+    let saved = Path::new(paths::SERVICE_TOKEN).exists();
+    if exists && saved {
+        step("service token (kept)");
+        return Ok(());
+    }
+    if exists {
+        pvesh(&["delete", &token_path])?;
+    }
+    // privsep 0: the token has the service user's permissions, so the ACLs
+    // granted to the user are the whole permission set.
+    let created = pvesh(&["create", &token_path, "--privsep", "0", "--comment", "proxbox node service"])?;
+    let full_id = created.get("full-tokenid").and_then(Value::as_str).context("pvesh returned no token ID")?;
+    let secret = created.get("value").and_then(Value::as_str).context("pvesh returned no token secret")?;
+    std::fs::create_dir_all(paths::CLUSTER_DIR).with_context(|| format!("cannot create {}", paths::CLUSTER_DIR))?;
+    std::fs::write(paths::SERVICE_TOKEN, format!("{full_id}={secret}\n"))
+        .with_context(|| format!("cannot write {}", paths::SERVICE_TOKEN))?;
+    step(&format!("service token in {}", paths::SERVICE_TOKEN));
+    Ok(())
+}
+
+/// Creates the SDN zone, VNet and subnet if missing. Returns true when
+/// anything changed and the SDN config needs applying.
+fn ensure_network(settings: &Settings, net: &Subnet, dns: Ipv4Addr) -> anyhow::Result<bool> {
+    refuse_foreign_pending_sdn(settings)?;
+    let mut changed = false;
+    if !has_entry(&pvesh(&["get", "/cluster/sdn/zones"])?, "zone", &settings.zone) {
+        pvesh(&[
+            "create",
+            "/cluster/sdn/zones",
+            "--zone",
+            &settings.zone,
+            "--type",
+            "simple",
+            "--dhcp",
+            "dnsmasq",
+            "--ipam",
+            "pve",
+        ])?;
+        changed = true;
+    }
+    step(&format!("SDN zone {}", settings.zone));
+    if !has_entry(&pvesh(&["get", "/cluster/sdn/vnets"])?, "vnet", &settings.vnet) {
+        pvesh(&["create", "/cluster/sdn/vnets", "--vnet", &settings.vnet, "--zone", &settings.zone])?;
+        changed = true;
+    }
+    step(&format!("SDN VNet {}", settings.vnet));
+    let subnets_path = format!("/cluster/sdn/vnets/{}/subnets", settings.vnet);
+    let subnets = pvesh(&["get", &subnets_path])?;
+    let existing: Vec<String> = subnets
+        .as_array()
+        .map(|items| items.iter().filter_map(|s| s.get("cidr").and_then(Value::as_str).map(str::to_owned)).collect())
+        .unwrap_or_default();
+    if existing.is_empty() {
+        let range = format!("start-address={},end-address={}", net.first_dhcp, net.last_dhcp);
+        pvesh(&[
+            "create",
+            &subnets_path,
+            "--type",
+            "subnet",
+            "--subnet",
+            &net.cidr,
+            "--gateway",
+            &net.gateway.to_string(),
+            "--snat",
+            "1",
+            "--dhcp-range",
+            &range,
+            "--dhcp-dns-server",
+            &dns.to_string(),
+        ])?;
+        changed = true;
+        step(&format!("SDN subnet {} (gateway {}, DHCP {}-{})", net.cidr, net.gateway, net.first_dhcp, net.last_dhcp));
+    } else {
+        step(&format!("SDN subnet {} (kept)", existing.join(", ")));
+    }
+    // An earlier `init` may have created these and stopped before applying.
+    let left_pending = pending_sdn(settings)?.iter().any(|p| p.ours);
+    Ok(changed || left_pending)
+}
+
+/// One SDN zone or VNet with changes that are not applied yet.
+struct Pending {
+    what: String,
+    ours: bool,
+}
+
+fn pending_sdn(settings: &Settings) -> anyhow::Result<Vec<Pending>> {
+    let mut pending = Vec::new();
+    for (path, key, ours) in
+        [("/cluster/sdn/zones", "zone", &settings.zone), ("/cluster/sdn/vnets", "vnet", &settings.vnet)]
+    {
+        let items = pvesh(&["get", path, "--pending", "1"])?;
+        for item in items.as_array().into_iter().flatten() {
+            if item.get("state").and_then(Value::as_str).is_none() {
+                continue;
+            }
+            let id = item.get(key).and_then(Value::as_str).unwrap_or("?");
+            pending.push(Pending { what: format!("{key} {id}"), ours: id == ours.as_str() });
+        }
+    }
+    Ok(pending)
+}
+
+/// Applying SDN config applies every pending change in the cluster. Refuse
+/// when someone else has changes waiting, so `init` never applies them.
+/// Pending changes to proxbox's own zone and VNet (from an earlier `init`
+/// that stopped part-way) are fine.
+fn refuse_foreign_pending_sdn(settings: &Settings) -> anyhow::Result<()> {
+    let foreign: Vec<String> = pending_sdn(settings)?.into_iter().filter(|p| !p.ours).map(|p| p.what).collect();
+    if !foreign.is_empty() {
+        bail!(
+            "the cluster has SDN changes that are not applied yet ({}); apply or revert them first",
+            foreign.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn apply_sdn() -> anyhow::Result<()> {
+    let upid = pvesh(&["set", "/cluster/sdn"])?;
+    if let Some(upid) = upid.as_str() {
+        wait_task(upid, Duration::from_secs(300))?;
+    }
+    step("SDN config applied");
+    Ok(())
+}
+
+fn wait_task(upid: &str, timeout: Duration) -> anyhow::Result<()> {
+    // UPID:NODE:...: the node is the second field.
+    let node = upid.split(':').nth(1).context("malformed task ID")?;
+    let path = format!("/nodes/{node}/tasks/{upid}/status");
+    let deadline = Instant::now() + timeout;
+    loop {
+        let status = pvesh(&["get", &path])?;
+        if status.get("status").and_then(Value::as_str) == Some("stopped") {
+            let exit = status.get("exitstatus").and_then(Value::as_str).unwrap_or_default();
+            if exit == "OK" || exit.starts_with("WARNINGS") {
+                return Ok(());
+            }
+            bail!("task {upid} failed: {exit}");
+        }
+        if Instant::now() >= deadline {
+            bail!("task {upid} did not finish in {} seconds", timeout.as_secs());
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// An IPv4 subnet with the gateway and DHCP range proxbox uses in it.
+struct Subnet {
+    cidr: String,
+    gateway: Ipv4Addr,
+    first_dhcp: Ipv4Addr,
+    last_dhcp: Ipv4Addr,
+}
+
+impl Subnet {
+    /// Gateway is the first address; DHCP runs from the 10th address to the
+    /// 6th from the end.
+    fn parse(cidr: &str) -> anyhow::Result<Self> {
+        let (addr, prefix) = cidr.split_once('/').context("subnet must look like 10.248.0.0/24")?;
+        let addr: Ipv4Addr = addr.parse().context("subnet address is not IPv4")?;
+        let prefix: u32 = prefix.parse().context("subnet prefix is not a number")?;
+        if !(16..=27).contains(&prefix) {
+            bail!("subnet prefix must be between /16 and /27");
+        }
+        let mask = u32::MAX << (32 - prefix);
+        let network = u32::from(addr) & mask;
+        if network != u32::from(addr) {
+            bail!("{cidr} is not a network address; use {}/{prefix}", Ipv4Addr::from(network));
+        }
+        let broadcast = network | !mask;
+        Ok(Self {
+            cidr: cidr.to_owned(),
+            gateway: Ipv4Addr::from(network + 1),
+            first_dhcp: Ipv4Addr::from(network + 10),
+            last_dhcp: Ipv4Addr::from(broadcast - 5),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Ways subnet parsing could fail, written before these tests:
+    //! 1. a host address instead of a network address is silently changed;
+    //! 2. very small or very large prefixes give an empty or huge range;
+    //! 3. the DHCP range overlaps the gateway or the broadcast address.
+
+    use super::*;
+
+    #[test]
+    fn computes_gateway_and_range() {
+        let net = Subnet::parse("10.248.0.0/24").unwrap();
+        assert_eq!(net.gateway, Ipv4Addr::new(10, 248, 0, 1));
+        assert_eq!(net.first_dhcp, Ipv4Addr::new(10, 248, 0, 10));
+        assert_eq!(net.last_dhcp, Ipv4Addr::new(10, 248, 0, 250));
+    }
+
+    #[test]
+    fn rejects_host_addresses_and_odd_prefixes() {
+        assert!(Subnet::parse("10.248.0.5/24").is_err());
+        assert!(Subnet::parse("10.0.0.0/8").is_err());
+        assert!(Subnet::parse("10.248.0.0/30").is_err());
+        assert!(Subnet::parse("fd00::/64").is_err());
+    }
+}

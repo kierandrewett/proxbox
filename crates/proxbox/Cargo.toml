@@ -1,0 +1,47 @@
+[package]
+name = "proxbox"
+description = "Disposable Linux boxes on Proxmox VE: node service, CLI and MCP server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+axum-server.workspace = true
+clap.workspace = true
+getrandom.workspace = true
+libc.workspace = true
+nix.workspace = true
+proxbox-api.workspace = true
+reqwest.workspace = true
+rpassword.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+toml.workspace = true
+url.workspace = true
+
+[package.metadata.deb]
+maintainer = "proxbox maintainers <proxbox@users.noreply.github.com>"
+copyright = "proxbox contributors"
+license-file = ["../../LICENSE", "0"]
+extended-description = """\
+proxbox gives people and AI agents disposable Linux boxes on Proxmox VE. \
+On a Proxmox VE node the package runs the proxbox node service. On any other \
+machine it installs the proxbox command-line client."""
+section = "admin"
+priority = "optional"
+depends = "$auto, adduser"
+recommends = "skopeo, dnsmasq"
+maintainer-scripts = "../../debian/"
+assets = [
+    ["target/release/proxbox", "usr/bin/", "755"],
+    ["../../debian/proxbox.service", "usr/lib/systemd/system/", "644"],
+    ["../../README.md", "usr/share/doc/proxbox/", "644"],
+]

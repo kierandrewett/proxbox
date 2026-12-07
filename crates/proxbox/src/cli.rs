@@ -1,0 +1,428 @@
+//! The client commands: `login`, `create`, `list`, `delete`.
+//!
+//! Data goes to stdout (box IDs, tables, JSON); progress and messages go to
+//! stderr, so scripts can capture output cleanly.
+
+use std::collections::BTreeMap;
+use std::io::{IsTerminal, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use proxbox_api::tls;
+use proxbox_api::types::{BoxInfo, CreateRequest, DEFAULT_PORT, ErrorBody, WhoAmI};
+use reqwest::{Method, Url};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::paths;
+
+/// `~/.config/proxbox/config.toml`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ClientConfig {
+    current: Option<String>,
+    #[serde(default)]
+    contexts: BTreeMap<String, Saved>,
+}
+
+/// One cluster the CLI can talk to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Saved {
+    pub url: String,
+    /// Proxmox API token as `USER@REALM!NAME=SECRET`.
+    pub token: String,
+    /// Pinned SHA-256 fingerprint of the node certificate.
+    pub fingerprint: Option<String>,
+}
+
+impl ClientConfig {
+    fn load() -> anyhow::Result<Self> {
+        let path = paths::client_config()?;
+        match std::fs::read_to_string(&path) {
+            Ok(text) => toml::from_str(&text).with_context(|| format!("{} is not valid", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
+        }
+    }
+
+    /// Writes the config readable only by the user, replacing the old file
+    /// in one rename so a crash never leaves half a file.
+    fn save(&self) -> anyhow::Result<()> {
+        let path = paths::client_config()?;
+        let dir = path.parent().context("config path has no directory")?;
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        let tmp = dir.join(".config.toml.tmp");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .with_context(|| format!("cannot write {}", tmp.display()))?;
+        file.write_all(toml::to_string_pretty(self)?.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &path).with_context(|| format!("cannot replace {}", path.display()))?;
+        std::fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    }
+}
+
+/// Picks the context: `PROXBOX_URL` and `PROXBOX_TOKEN` override everything,
+/// then `--context`, then the current context.
+pub fn resolve_context(name: Option<&str>) -> anyhow::Result<Saved> {
+    if let (Ok(url), Ok(token)) = (std::env::var("PROXBOX_URL"), std::env::var("PROXBOX_TOKEN")) {
+        let fingerprint =
+            std::env::var("PROXBOX_FINGERPRINT").ok().map(|f| normalise_fingerprint_arg(&f)).transpose()?;
+        return Ok(Saved { url: normalise_url(&url)?, token, fingerprint });
+    }
+    let config = ClientConfig::load()?;
+    let name = name.map(str::to_owned).or(config.current.clone()).context("not logged in; run `proxbox login URL`")?;
+    config.contexts.get(&name).cloned().with_context(|| format!("no context named {name}; run `proxbox login`"))
+}
+
+/// HTTP client for one proxbox node.
+pub struct Api {
+    http: reqwest::Client,
+    base: String,
+    authorization: String,
+}
+
+impl Api {
+    pub fn new(context: &Saved) -> anyhow::Result<Self> {
+        let config = tls::pinned_or_public_config(context.fingerprint.as_deref())?;
+        let http = reqwest::Client::builder()
+            .use_preconfigured_tls(config)
+            .connect_timeout(Duration::from_secs(10))
+            .build()?;
+        Ok(Self { http, base: context.url.clone(), authorization: format!("PVEAPIToken={}", context.token) })
+    }
+
+    async fn send<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&impl Serialize>,
+    ) -> anyhow::Result<T> {
+        let url = format!("{}{path}", self.base);
+        let mut request = self.http.request(method, &url).header("Authorization", &self.authorization);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let response = request.send().await.with_context(|| format!("cannot reach {}", self.base))?;
+        let status = response.status();
+        let bytes = response.bytes().await?;
+        if !status.is_success() {
+            let message = serde_json::from_slice::<ErrorBody>(&bytes)
+                .map(|e| e.error)
+                .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).trim().to_owned());
+            bail!("{message} (HTTP {})", status.as_u16());
+        }
+        if bytes.is_empty() {
+            return Ok(serde_json::from_value(serde_json::Value::Null)?);
+        }
+        serde_json::from_slice(&bytes).with_context(|| format!("unexpected response from {url}"))
+    }
+
+    pub async fn get<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<T> {
+        self.send(Method::GET, path, None::<&()>).await
+    }
+}
+
+#[derive(Debug, clap::Args)]
+pub struct LoginArgs {
+    /// Any node of the cluster, for example https://node1.example.com:8009.
+    url: String,
+    /// Name for this context. Default: the host name.
+    #[arg(long)]
+    name: Option<String>,
+    /// Proxmox API token ID, as USER@REALM!NAME. The secret is read from
+    /// PROXBOX_TOKEN_SECRET or asked for.
+    #[arg(long)]
+    token_id: Option<String>,
+    /// Expected SHA-256 fingerprint of the node certificate.
+    #[arg(long)]
+    fingerprint: Option<String>,
+    /// Trust the certificate without asking.
+    #[arg(long)]
+    yes: bool,
+}
+
+pub async fn login(args: LoginArgs) -> anyhow::Result<()> {
+    let base = normalise_url(&args.url)?;
+    let (der, public) = fetch_certificate(&base).await?;
+    let seen = tls::fingerprint(&der);
+    if let Some(expected) = &args.fingerprint {
+        if normalise_fingerprint_arg(expected)? != seen {
+            bail!("the node certificate is {seen}, not the expected {expected}");
+        }
+    } else if !public {
+        eprintln!("The node's certificate is not publicly trusted. Its SHA-256 fingerprint is:");
+        eprintln!("  {seen}");
+        eprintln!("Compare it with the fingerprint under Node > System > Certificates in the Proxmox web UI.");
+        if !args.yes && !confirm("Trust this certificate?")? {
+            bail!("not trusted; nothing saved");
+        }
+    }
+
+    let token_id = match args.token_id {
+        Some(id) => id,
+        None => prompt("Proxmox API token ID (USER@REALM!NAME): ")?,
+    };
+    if !token_id.contains('@') || !token_id.contains('!') {
+        bail!("token ID must look like USER@REALM!NAME");
+    }
+    let secret = match std::env::var("PROXBOX_TOKEN_SECRET") {
+        Ok(secret) => secret,
+        Err(_) => rpassword::prompt_password("Token secret: ").context("cannot read the token secret")?,
+    };
+    let context = Saved { url: base.clone(), token: format!("{token_id}={}", secret.trim()), fingerprint: Some(seen) };
+    let who: WhoAmI = Api::new(&context)?.get("/api/v1/whoami").await?;
+
+    let name = match args.name {
+        Some(name) => name,
+        None => Url::parse(&base)?.host_str().unwrap_or("default").trim_matches(['[', ']']).to_owned(),
+    };
+    let mut config = ClientConfig::load()?;
+    config.contexts.insert(name.clone(), context);
+    config.current = Some(name.clone());
+    config.save()?;
+    eprintln!("Logged in to node {} as {} (context {name}).", who.node, who.token_id);
+    if !who.can_create {
+        eprintln!("This token cannot use boxes yet: grant it the ProxboxUser role on /pool/proxbox.");
+    }
+    Ok(())
+}
+
+#[derive(Debug, clap::Args)]
+pub struct CreateArgs {
+    #[arg(long)]
+    name: Option<String>,
+    /// CPU cores.
+    #[arg(long, default_value_t = 2)]
+    cpu: u32,
+    /// Memory in GB.
+    #[arg(long, default_value_t = 4)]
+    mem: u32,
+    /// Root disk in GB.
+    #[arg(long, default_value_t = 12)]
+    disk: u32,
+    /// OCI image with a tag, for example docker.io/library/debian:trixie.
+    #[arg(long)]
+    image: Option<String>,
+    /// Node to create the box on.
+    #[arg(long)]
+    node: Option<String>,
+    /// Idle time before the box is deleted, for example 30m, 6h or 2d.
+    #[arg(long, value_parser = parse_duration, conflicts_with = "keep")]
+    ttl: Option<u64>,
+    /// Never delete the box for being idle.
+    #[arg(long)]
+    keep: bool,
+    /// Print the box as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+pub async fn create(context: Option<&str>, args: CreateArgs) -> anyhow::Result<()> {
+    let api = Api::new(&resolve_context(context)?)?;
+    let request = CreateRequest {
+        request_id: random_hex(16),
+        name: args.name,
+        cpu: args.cpu,
+        mem_gb: args.mem,
+        disk_gb: args.disk,
+        image: args.image,
+        node: args.node,
+        ttl_secs: args.ttl,
+        keep: args.keep,
+    };
+    eprintln!("Creating box...");
+    let info: BoxInfo = api.send(Method::POST, "/api/v1/boxes", Some(&request)).await?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&info)?);
+    } else {
+        eprintln!("Created box {} ({}) on {}, VMID {}.", info.id, info.name, info.node, info.vmid);
+        println!("{}", info.id);
+    }
+    Ok(())
+}
+
+pub async fn list(context: Option<&str>, json: bool) -> anyhow::Result<()> {
+    let api = Api::new(&resolve_context(context)?)?;
+    let boxes: Vec<BoxInfo> = api.get("/api/v1/boxes").await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&boxes)?);
+        return Ok(());
+    }
+    if boxes.is_empty() {
+        eprintln!("No boxes.");
+        return Ok(());
+    }
+    let now = crate::serve::worker::unix_now();
+    let rows: Vec<[String; 7]> = boxes
+        .iter()
+        .map(|b| {
+            [
+                b.id.clone(),
+                b.name.clone(),
+                b.node.clone(),
+                b.status.clone(),
+                age(now - b.created),
+                b.lease_until.map_or_else(|| "kept".to_owned(), |until| age(until - now)),
+                b.image.clone(),
+            ]
+        })
+        .collect();
+    print_table(["ID", "NAME", "NODE", "STATUS", "AGE", "IDLE LEFT", "IMAGE"], &rows);
+    Ok(())
+}
+
+pub async fn delete(context: Option<&str>, key: &str) -> anyhow::Result<()> {
+    let api = Api::new(&resolve_context(context)?)?;
+    let path = format!("/api/v1/boxes/{}", proxbox_api::pve::segment(key));
+    api.send::<serde_json::Value>(Method::DELETE, &path, None::<&()>).await?;
+    eprintln!("Deleted {key}.");
+    Ok(())
+}
+
+fn print_table<const N: usize>(headers: [&str; N], rows: &[[String; N]]) {
+    let mut widths = headers.map(str::len);
+    for row in rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.len());
+        }
+    }
+    let line = |cells: Vec<&str>| {
+        let padded: Vec<String> = cells.iter().zip(widths).map(|(c, w)| format!("{c:<w$}")).collect();
+        println!("{}", padded.join("  ").trim_end());
+    };
+    line(headers.to_vec());
+    for row in rows {
+        line(row.iter().map(String::as_str).collect());
+    }
+}
+
+/// Short human form of a number of seconds: 45s, 12m, 5h, 3d.
+fn age(secs: i64) -> String {
+    let secs = secs.max(0);
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m", secs / 60),
+        3600..86_400 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86_400),
+    }
+}
+
+/// Parses 90, 90s, 30m, 6h or 2d into seconds.
+fn parse_duration(input: &str) -> Result<u64, String> {
+    let input = input.trim();
+    let (number, unit) = match input.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
+        Some((i, _)) => input.split_at(i),
+        None => (input, "s"),
+    };
+    let n: u64 = number.parse().map_err(|_| format!("{input:?} is not a duration such as 30m, 6h or 2d"))?;
+    let scale = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        _ => return Err(format!("{input:?} has an unknown unit; use s, m, h or d")),
+    };
+    n.checked_mul(scale).ok_or_else(|| format!("{input:?} is too long"))
+}
+
+/// Accepts `host`, `host:port` or a full URL; fills in https and port 8009.
+fn normalise_url(input: &str) -> anyhow::Result<String> {
+    let with_scheme = if input.contains("://") { input.to_owned() } else { format!("https://{input}") };
+    let mut url = Url::parse(&with_scheme).with_context(|| format!("{input:?} is not a URL"))?;
+    if url.scheme() != "https" {
+        bail!("proxbox nodes only speak https");
+    }
+    if url.host_str().is_none() {
+        bail!("{input:?} has no host");
+    }
+    if url.port().is_none() {
+        url.set_port(Some(DEFAULT_PORT)).map_err(|()| anyhow::anyhow!("cannot set a port on {input:?}"))?;
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+fn normalise_fingerprint_arg(input: &str) -> anyhow::Result<String> {
+    tls::normalise_fingerprint(input).with_context(|| format!("{input:?} is not a SHA-256 fingerprint"))
+}
+
+/// Connects once to read the node certificate before trusting it.
+async fn fetch_certificate(base: &str) -> anyhow::Result<(Vec<u8>, bool)> {
+    let url = Url::parse(base)?;
+    let port = url.port_or_known_default().unwrap_or(DEFAULT_PORT);
+    let (connect_host, server_name) = match url.host().context("URL has no host")? {
+        url::Host::Domain(d) => (d.to_owned(), rustls::pki_types::ServerName::try_from(d.to_owned())?),
+        url::Host::Ipv4(ip) => {
+            (ip.to_string(), rustls::pki_types::ServerName::IpAddress(std::net::IpAddr::V4(ip).into()))
+        }
+        url::Host::Ipv6(ip) => {
+            (ip.to_string(), rustls::pki_types::ServerName::IpAddress(std::net::IpAddr::V6(ip).into()))
+        }
+    };
+    let verifier = tls::CaptureVerifier::new()?;
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(verifier.config()?));
+    let tcp =
+        tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect((connect_host.as_str(), port)))
+            .await
+            .with_context(|| format!("timed out connecting to {base}"))?
+            .with_context(|| format!("cannot connect to {base}"))?;
+    connector.connect(server_name, tcp).await.with_context(|| format!("TLS handshake with {base} failed"))?;
+    verifier.seen().context("the node sent no certificate")
+}
+
+fn confirm(question: &str) -> anyhow::Result<bool> {
+    if !std::io::stdin().is_terminal() {
+        bail!("cannot ask for confirmation without a terminal; pass --fingerprint or --yes");
+    }
+    let answer = prompt(&format!("{question} [y/N] "))?;
+    Ok(matches!(answer.as_str(), "y" | "Y" | "yes"))
+}
+
+fn prompt(question: &str) -> anyhow::Result<String> {
+    eprint!("{question}");
+    std::io::stderr().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(line.trim().to_owned())
+}
+
+fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    getrandom::fill(&mut buf).expect("the OS random source is available");
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    //! Ways argument parsing could fail, written before these tests:
+    //! 1. a bare host gets http or no port, so login talks to the wrong place;
+    //! 2. a plain number or an unknown unit is misread as a duration;
+    //! 3. a huge duration overflows instead of failing.
+
+    use super::*;
+
+    #[test]
+    fn urls_get_https_and_the_default_port() {
+        assert_eq!(normalise_url("node1.example.com").unwrap(), "https://node1.example.com:8009");
+        assert_eq!(normalise_url("https://node1.example.com:9000/x").unwrap(), "https://node1.example.com:9000");
+        assert_eq!(normalise_url("192.0.2.10").unwrap(), "https://192.0.2.10:8009");
+        assert!(normalise_url("http://node1.example.com").is_err());
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("90"), Ok(90));
+        assert_eq!(parse_duration("30m"), Ok(1800));
+        assert_eq!(parse_duration("6h"), Ok(21_600));
+        assert_eq!(parse_duration("2d"), Ok(172_800));
+        assert!(parse_duration("5w").is_err());
+        assert!(parse_duration("h").is_err());
+        assert!(parse_duration(&format!("{}d", u64::MAX)).is_err());
+    }
+}

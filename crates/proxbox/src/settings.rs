@@ -1,0 +1,60 @@
+//! Cluster-wide server settings, stored in `/etc/pve/priv/proxbox/config.toml`.
+
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
+
+use crate::paths;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    /// Address `proxbox serve` listens on.
+    pub listen: String,
+    /// Storage for box root disks.
+    pub rootfs_storage: String,
+    /// File-based storage for pulled OCI images.
+    pub image_storage: String,
+    /// Proxmox SDN zone and VNet that boxes attach to.
+    pub zone: String,
+    pub vnet: String,
+    /// Image used when `create` names none.
+    pub default_image: String,
+    /// Idle lease when `create` names none.
+    pub default_ttl_secs: u64,
+    /// Largest box one request may ask for.
+    pub max_cpu: u32,
+    pub max_mem_gb: u32,
+    pub max_disk_gb: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            listen: format!("[::]:{}", proxbox_api::types::DEFAULT_PORT),
+            rootfs_storage: "local-lvm".into(),
+            image_storage: "local".into(),
+            zone: "proxbox".into(),
+            vnet: "proxbr0".into(),
+            default_image: "docker.io/library/debian:trixie".into(),
+            default_ttl_secs: 6 * 3600,
+            max_cpu: 16,
+            max_mem_gb: 64,
+            max_disk_gb: 200,
+        }
+    }
+}
+
+impl Settings {
+    /// Reads the cluster settings, or the defaults when the file is missing.
+    pub fn load() -> anyhow::Result<Self> {
+        match std::fs::read_to_string(paths::CLUSTER_CONFIG) {
+            Ok(text) => toml::from_str(&text).with_context(|| format!("{} is not valid", paths::CLUSTER_CONFIG)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("cannot read {}", paths::CLUSTER_CONFIG)),
+        }
+    }
+
+    pub fn to_toml(&self) -> String {
+        toml::to_string_pretty(self).expect("Settings always serialise")
+    }
+}
