@@ -1,0 +1,14 @@
+#!/bin/sh
+set -e
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+
+# Cluster-wide state (/etc/pve/priv/proxbox, the pool, roles, service user and
+# network) is left in place on purge: other nodes may still use it.
+if [ "$1" = "purge" ] && getent passwd proxbox >/dev/null; then
+    deluser --system --quiet proxbox || true
+fi
+
+exit 0

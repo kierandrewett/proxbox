@@ -1,0 +1,19 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+    if ! getent passwd proxbox >/dev/null; then
+        adduser --system --group --no-create-home --home /nonexistent --quiet proxbox
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        # The node service only runs on Proxmox VE nodes. On other machines
+        # the package installs the command-line client only.
+        if [ -d /etc/pve/local ]; then
+            systemctl enable proxbox.service >/dev/null 2>&1 || true
+            systemctl restart proxbox.service || true
+        fi
+    fi
+fi
+
+exit 0

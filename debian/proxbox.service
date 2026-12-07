@@ -1,0 +1,15 @@
+[Unit]
+Description=proxbox node service
+Documentation=https://github.com/kierandrewett/proxbox
+After=pve-cluster.service pveproxy.service network-online.target
+Wants=pve-cluster.service network-online.target
+ConditionPathExists=/etc/pve/local
+
+[Service]
+ExecStart=/usr/bin/proxbox serve
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target
