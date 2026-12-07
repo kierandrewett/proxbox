@@ -84,9 +84,10 @@ flowchart LR
 | worker | root, child of front over a socketpair | holds the service token; creates and deletes boxes; `attach`, `push`, `pull` into proxbox containers on this node; reaps this node's expired boxes |
 
 The worker accepts only typed requests. Except for `create`, each names a VMID
-on its own node that is in the `proxbox` pool and carries the `proxbox` tag. It
-never runs a host command, never passes caller input through a shell, and never
-gives the service token to the front.
+on its own node that is in the `proxbox` pool and carries the `proxbox` tag.
+The only host program it starts is `/usr/bin/lxc-attach`, with fixed options
+and the caller's argv after `--`, never through a shell. It never gives the
+service token to the front.
 
 ### Identity and permissions
 
@@ -140,15 +141,18 @@ continues from its current state.
 
 ### Exec, files and shell
 
-- **exec:** the worker attaches to the container's namespaces and cgroup (as
-  `lxc-attach` does) and runs argv directly with a clean environment. Output
-  and the exit code stream back over WebSocket.
-- **push, pull:** the worker enters the container's user and mount namespaces
-  (as `pct push` does), so paths, symlinks and file ownership resolve inside
-  the box. Transfers stream and end with a SHA-256 check.
-- **shell:** an attached process with a pty. The owning node keeps the pty for
-  10 minutes after a disconnect, so `proxbox shell ID` reattaches. Sessions do
-  not survive a service restart.
+- **exec:** the worker starts `lxc-attach -n VMID --clear-env [--uid U --gid G]
+  -- ARGV...`. LXC applies the container's AppArmor profile, seccomp filter,
+  cgroup and capability limits, as it does for `pct exec`; proxbox does not
+  reimplement them. Output and the exit code stream back over WebSocket.
+- **push, pull:** in-process, with no program run inside the box. The worker
+  opens paths under `/proc/PID/root` of the container's init with `openat2`
+  and `RESOLVE_IN_ROOT`, so symlinks cannot leave the box, and sets file
+  ownership through the container's uid map. Transfers stream and end with a
+  SHA-256 check.
+- **shell:** `lxc-attach` as for exec, with a pty. The owning node keeps the
+  pty for 10 minutes after a disconnect, so `proxbox shell ID` reattaches.
+  Sessions do not survive a service restart.
 
 ### Lifecycle and reaping
 
