@@ -72,7 +72,7 @@ flowchart LR
     end
     FS[("/etc/pve: users, tokens, pools,<br/>cluster CA, node certs, members,<br/>container configs, SDN")]
   end
-  D1 -- "client's own token" --> P1
+  D1 -- "proxbox service token" --> P1
   D1 -- "mTLS with node certs" --> D2
   D1 -- "attach, files" --> B1
   D2 -- "attach, files" --> B2
@@ -87,27 +87,38 @@ flowchart LR
 | Process | Runs as | Does |
 | --- | --- | --- |
 | front | system user `proxbox` | TLS listener, authentication, routing, forwarding to other nodes, MCP endpoint, sessions |
-| worker | root, child of front over a socketpair | `attach`, `push`, `pull` into proxbox containers on this node; reaps this node's expired boxes |
+| worker | root, child of front over a socketpair | holds the service token; creates and deletes boxes; `attach`, `push`, `pull` into proxbox containers on this node; reaps this node's expired boxes |
 
-The worker accepts only typed requests for a VMID on its own node that is in the
-`proxbox` pool and carries the `proxbox` tag. It never runs a host command and
-never passes caller input through a shell.
+The worker accepts only typed requests. Except for `create`, each names a VMID
+on its own node that is in the `proxbox` pool and carries the `proxbox` tag. It
+never runs a host command, never passes caller input through a shell, and never
+gives the service token to the front.
 
 ### Identity and permissions
 
 - **TLS:** the service uses the node's Proxmox certificate (the custom or ACME
   certificate if set, else the one the cluster CA signed). Clients trust a node
   the same way they trust its web UI.
-- **Clients:** authenticate with a Proxmox API token. The service checks it by
-  calling the local Proxmox API with that token, and makes lifecycle calls with
-  the same token. Proxmox enforces its own permissions and its task log names
-  the real user.
-- **Inside the box:** `exec`, `push`, `pull` and `shell` require `VM.Console` on
-  the container, the privilege Proxmox already uses for console access.
+- **Clients:** authenticate with a Proxmox API token. The service checks the
+  token and reads its privileges by calling the local Proxmox API with it.
+- **Users get no container config rights.** The `ProxboxUser` role holds only
+  `VM.Audit`, `VM.Console` and `Pool.Audit`. Users cannot edit a box's tags,
+  description or resources, so they cannot change its owner or lease or hide
+  it from the reaper.
+- **The service makes every change.** `proxbox init` creates the Proxmox user
+  `proxbox@pve` and an API token for it, limited to the `proxbox` pool, the
+  image storage and the proxbox network. The token lives in `/etc/pve/priv`,
+  which only root can read, so only the worker uses it. Proxmox task logs name
+  `proxbox@pve`; the service journal records the requesting token for every
+  create and delete.
+- **Who may do what:** `create`, `list` and `sweep` need the `ProxboxUser`
+  privileges on `/pool/proxbox`. `exec`, `push`, `pull`, `shell` and `delete`
+  need `VM.Console` on the container and the caller's token must be the owner
+  recorded in the box description.
 - **Between nodes:** mTLS with each node's certificate, checked against the
   cluster CA in `/etc/pve`. Peers come from the cluster member list.
-- **Setup:** `proxbox init` creates the `proxbox` pool, a `ProxboxUser` role
-  and the network once per cluster. Granting a user the role on
+- **Setup:** `proxbox init` creates the pool, the role, the service user and
+  token, and the network once per cluster. Granting a user `ProxboxUser` on
   `/pool/proxbox` is all the access setup there is.
 
 ### Box state
@@ -118,19 +129,19 @@ The container's own Proxmox config is the only state:
 - one line in the description, `proxbox: {...}`, holding the owner (token ID),
   request ID, image, lease expiry and keep flag.
 
+Only the service writes these fields; users have no privilege to edit them.
 Proxmox replicates container configs across the cluster, so every node sees
-every box. There are no state files and no event log; the Proxmox task log
-records lifecycle actions. `create` is idempotent on the request ID: a retry
-finds the existing container by its description and continues from its
-current state.
+every box. There are no state files and no event log. `create` is idempotent
+on the request ID: a retry finds the existing container by its description and
+continues from its current state.
 
 ### Box creation
 
 1. Front picks a node: `--node`, else the node with the most free memory from
    the cluster resource list.
 2. Ensures the image is cached on that node with Proxmox `oci-registry-pull`.
-3. Creates the container in the `proxbox` pool on the proxbox network, with
-   caps, tag and description, using the client's token.
+3. The worker creates the container with the service token, in the `proxbox`
+   pool on the proxbox network, with caps, tag and description.
 4. Starts it and waits for Proxmox to report it running.
 
 ### Exec, files and shell
@@ -266,7 +277,8 @@ file over about 800 lines.
   changes on a Proxmox node outside what `proxbox init` creates, publishing a
   release.
 - Never: run caller input through a host shell, give the worker a generic file
-  or command action, store credentials other than the CLI's own token.
+  or command action, give users container config privileges, store credentials
+  other than the CLI's own token and the service token in `/etc/pve/priv`.
 
 ## Phases
 
