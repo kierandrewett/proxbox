@@ -61,11 +61,15 @@ pub struct Resource {
 }
 
 impl Resource {
+    /// True when the resource is a container in the proxbox pool.
+    pub fn in_pool(&self) -> bool {
+        self.kind == "lxc" && self.pool.as_deref() == Some(crate::types::POOL)
+    }
+
     /// True when the resource is a container in the proxbox pool with the
     /// proxbox tag.
     pub fn is_box(&self) -> bool {
-        self.kind == "lxc"
-            && self.pool.as_deref() == Some(crate::types::POOL)
+        self.in_pool()
             && self.tags.as_deref().is_some_and(|tags| tags.split([';', ',', ' ']).any(|t| t == crate::types::TAG))
     }
 }
@@ -99,6 +103,10 @@ impl Pve {
 
     pub async fn post<T: DeserializeOwned>(&self, path: &str, form: &[(&str, String)]) -> Result<T, PveError> {
         self.send(Method::POST, path, &[], Some(form)).await
+    }
+
+    pub async fn put<T: DeserializeOwned>(&self, path: &str, form: &[(&str, String)]) -> Result<T, PveError> {
+        self.send(Method::PUT, path, &[], Some(form)).await
     }
 
     pub async fn delete<T: DeserializeOwned>(&self, path: &str, query: &[(&str, String)]) -> Result<T, PveError> {

@@ -86,16 +86,21 @@ impl Worker {
             ("unprivileged", "1".into()),
             ("features", "nesting=1".into()),
             ("pool", POOL.into()),
-            ("tags", TAG.into()),
             ("description", box_meta.to_line()),
             // Images without an init would exit at once; keep PID 1 alive with
             // the image's own `sleep`. Nothing from proxbox runs in the box.
             ("entrypoint", "sleep infinity".into()),
-            ("start", "1".into()),
         ];
         eprintln!("[create] box {id} as VMID {vmid} for {owner}");
         let upid: String = self.pve.post(&format!("/nodes/{}/lxc", segment(&self.node)), &form).await?;
         self.pve.wait_task(&self.node, &upid, Duration::from_secs(600)).await?;
+        if let Err(e) = self.tag_and_start(&self.node, vmid, false, false).await {
+            eprintln!("[create] box {id} did not start; removing VMID {vmid}: {}", e.message);
+            if let Err(cleanup) = self.destroy(&self.node, vmid, false).await {
+                eprintln!("[create] cannot remove VMID {vmid}: {}", cleanup.message);
+            }
+            return Err(e);
+        }
         self.box_info(vmid).await
     }
 
@@ -135,9 +140,11 @@ impl Worker {
         Ok(Plan { image, hostname: request.name.clone(), ttl_secs })
     }
 
-    /// The box an earlier request with this ID made, if any.
+    /// The box an earlier request with this ID made, if any. Looks at every
+    /// container in the pool, tagged or not: a create may have stopped
+    /// before tagging.
     async fn find_request(&self, owner: &str, request_id: &str) -> Result<Option<Resource>, WorkerError> {
-        for resource in self.pve.guests().await?.into_iter().filter(Resource::is_box) {
+        for resource in self.pve.guests().await?.into_iter().filter(Resource::in_pool) {
             let (Some(node), Some(vmid)) = (&resource.node, resource.vmid) else { continue };
             let config = self.pve.lxc_config(node, vmid).await?;
             if let Some(m) = meta_of(&config)
@@ -152,13 +159,26 @@ impl Worker {
 
     async fn finish_existing(&self, resource: Resource) -> Result<BoxInfo, WorkerError> {
         let vmid = resource.vmid.unwrap_or_default();
-        if resource.status.as_deref() != Some("running") {
-            let node = resource.node.as_deref().unwrap_or(&self.node);
-            let path = format!("/nodes/{}/lxc/{vmid}/status/start", segment(node));
-            let upid: String = self.pve.post(&path, &[]).await?;
+        let node = resource.node.clone().unwrap_or_else(|| self.node.clone());
+        let running = resource.status.as_deref() == Some("running");
+        self.tag_and_start(&node, vmid, resource.is_box(), running).await?;
+        self.box_info(vmid).await
+    }
+
+    /// Tags a box and starts it. Proxmox checks tag changes against the
+    /// container itself, not the pool given at create time, so the tag can
+    /// only be set once the container is in the pool, where the service's
+    /// pool permissions reach it.
+    async fn tag_and_start(&self, node: &str, vmid: u32, tagged: bool, running: bool) -> Result<(), WorkerError> {
+        let base = format!("/nodes/{}/lxc/{vmid}", segment(node));
+        if !tagged {
+            let _: Value = self.pve.put(&format!("{base}/config"), &[("tags", TAG.into())]).await?;
+        }
+        if !running {
+            let upid: String = self.pve.post(&format!("{base}/status/start"), &[]).await?;
             self.pve.wait_task(node, &upid, Duration::from_secs(120)).await?;
         }
-        self.box_info(vmid).await
+        Ok(())
     }
 
     /// Makes sure the image is on the image storage and returns its volume ID.
@@ -201,15 +221,22 @@ impl Worker {
         if meta_of(&self.pve.lxc_config(&node, vmid).await?).is_none() {
             return Err(err(ErrorKind::Invalid, format!("VMID {vmid} has no proxbox metadata")));
         }
-        let base = format!("/nodes/{}/lxc/{vmid}", segment(&node));
-        if resource.status.as_deref() == Some("running") {
+        self.destroy(&node, vmid, resource.status.as_deref() == Some("running")).await?;
+        eprintln!("[delete] VMID {vmid}");
+        Ok(())
+    }
+
+    /// Stops (if running) and removes a container with its disks. Callers
+    /// check first that the container is a box.
+    async fn destroy(&self, node: &str, vmid: u32, running: bool) -> Result<(), WorkerError> {
+        let base = format!("/nodes/{}/lxc/{vmid}", segment(node));
+        if running {
             let upid: String = self.pve.post(&format!("{base}/status/stop"), &[]).await?;
-            self.pve.wait_task(&node, &upid, Duration::from_secs(120)).await?;
+            self.pve.wait_task(node, &upid, Duration::from_secs(120)).await?;
         }
         let query = [("purge", "1".to_owned()), ("destroy-unreferenced-disks", "1".to_owned())];
         let upid: String = self.pve.delete(&base, &query).await?;
-        self.pve.wait_task(&node, &upid, Duration::from_secs(300)).await?;
-        eprintln!("[delete] VMID {vmid}");
+        self.pve.wait_task(node, &upid, Duration::from_secs(300)).await?;
         Ok(())
     }
 
