@@ -101,10 +101,6 @@ impl Pve {
         self.send(Method::POST, path, &[], Some(form)).await
     }
 
-    pub async fn put<T: DeserializeOwned>(&self, path: &str, form: &[(&str, String)]) -> Result<T, PveError> {
-        self.send(Method::PUT, path, &[], Some(form)).await
-    }
-
     pub async fn delete<T: DeserializeOwned>(&self, path: &str, query: &[(&str, String)]) -> Result<T, PveError> {
         self.send(Method::DELETE, path, query, None).await
     }

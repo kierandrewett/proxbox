@@ -36,16 +36,25 @@ pub fn normalise_fingerprint(input: &str) -> Option<String> {
     Some(pairs.join(":"))
 }
 
-/// Accepts a server when its leaf certificate matches the pinned fingerprint,
-/// or, when web PKI is enabled, when the certificate chains to a public root.
+/// A server's leaf certificate (DER) and whether it chains to a public root.
+pub type Seen = (Vec<u8>, bool);
+
+/// Decides whether to trust a server certificate.
+///
+/// - Pinned: trust the certificate with `fingerprint`, or, when `webpki` is
+///   set, any certificate that chains to a public root.
+/// - Capture: record the certificate and whether it is publicly trusted,
+///   then accept it. Only `proxbox login` uses this, to show the fingerprint
+///   before anything is sent.
 #[derive(Debug)]
-struct PinnedVerifier {
+struct Verifier {
     fingerprint: Option<String>,
     webpki: Option<Arc<WebPkiServerVerifier>>,
+    capture: Option<Mutex<Option<Seen>>>,
     provider: Arc<CryptoProvider>,
 }
 
-impl ServerCertVerifier for PinnedVerifier {
+impl ServerCertVerifier for Verifier {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
@@ -54,18 +63,27 @@ impl ServerCertVerifier for PinnedVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
+        let public = || {
+            self.webpki
+                .as_ref()
+                .map(|w| w.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now))
+        };
+        if let Some(capture) = &self.capture {
+            let trusted = matches!(public(), Some(Ok(_)));
+            *capture.lock().expect("lock is never poisoned") = Some((end_entity.as_ref().to_vec(), trusted));
+            return Ok(ServerCertVerified::assertion());
+        }
         if let Some(expected) = &self.fingerprint
             && fingerprint(end_entity.as_ref()) == *expected
         {
             return Ok(ServerCertVerified::assertion());
         }
-        match &self.webpki {
-            Some(webpki) => webpki.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now),
-            None => Err(rustls::Error::General(format!(
+        public().unwrap_or_else(|| {
+            Err(rustls::Error::General(format!(
                 "server certificate {} does not match the pinned fingerprint",
                 fingerprint(end_entity.as_ref())
-            ))),
-        }
+            )))
+        })
     }
 
     fn verify_tls12_signature(
@@ -91,109 +109,60 @@ impl ServerCertVerifier for PinnedVerifier {
     }
 }
 
+impl Verifier {
+    fn new(fingerprint: Option<String>, use_webpki: bool, capture: bool) -> Result<Self, rustls::Error> {
+        let provider = provider();
+        let webpki = if use_webpki {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+                .build()
+                .map_err(|e| rustls::Error::General(e.to_string()))?;
+            Some(verifier)
+        } else {
+            None
+        };
+        Ok(Self { fingerprint, webpki, capture: capture.then(Mutex::default), provider })
+    }
+
+    fn into_config(self: Arc<Self>) -> Result<ClientConfig, rustls::Error> {
+        Ok(ClientConfig::builder_with_provider(self.provider.clone())
+            .with_safe_default_protocol_versions()?
+            .dangerous()
+            .with_custom_certificate_verifier(self)
+            .with_no_client_auth())
+    }
+}
+
 /// Client settings that trust only the pinned certificate.
 pub fn pinned_config(fingerprint: &str) -> Result<ClientConfig, rustls::Error> {
-    build(Some(fingerprint.to_owned()), false)
+    Arc::new(Verifier::new(Some(fingerprint.to_owned()), false, false)?).into_config()
 }
 
 /// Client settings that trust the pinned certificate or any certificate that
 /// chains to a public root, so a node that later moves to a public
 /// certificate keeps working.
 pub fn pinned_or_public_config(fingerprint: Option<&str>) -> Result<ClientConfig, rustls::Error> {
-    build(fingerprint.map(str::to_owned), true)
+    Arc::new(Verifier::new(fingerprint.map(str::to_owned), true, false)?).into_config()
 }
 
-fn build(fingerprint: Option<String>, use_webpki: bool) -> Result<ClientConfig, rustls::Error> {
-    let provider = provider();
-    let webpki = if use_webpki {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-            .build()
-            .map_err(|e| rustls::Error::General(e.to_string()))?;
-        Some(verifier)
-    } else {
-        None
-    };
-    let verifier = PinnedVerifier { fingerprint, webpki, provider: provider.clone() };
-    Ok(ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier))
-        .with_no_client_auth())
-}
+/// Records the certificate a server presents, for `proxbox login`.
+pub struct CertificateCapture(Arc<Verifier>);
 
-/// Records the server's leaf certificate and whether it chains to a public
-/// root, then accepts it. Used only by `proxbox login` to show the
-/// fingerprint before anything is sent.
-#[derive(Debug)]
-pub struct CaptureVerifier {
-    webpki: Arc<WebPkiServerVerifier>,
-    provider: Arc<CryptoProvider>,
-    seen: Mutex<Option<(Vec<u8>, bool)>>,
-}
-
-impl CaptureVerifier {
-    pub fn new() -> Result<Arc<Self>, rustls::Error> {
-        let provider = provider();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let webpki = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-            .build()
-            .map_err(|e| rustls::Error::General(e.to_string()))?;
-        Ok(Arc::new(Self { webpki, provider, seen: Mutex::new(None) }))
+impl CertificateCapture {
+    pub fn new() -> Result<Self, rustls::Error> {
+        Ok(Self(Arc::new(Verifier::new(None, true, true)?)))
     }
 
-    /// Client settings that use this verifier.
-    pub fn config(self: &Arc<Self>) -> Result<ClientConfig, rustls::Error> {
-        Ok(ClientConfig::builder_with_provider(self.provider.clone())
-            .with_safe_default_protocol_versions()?
-            .dangerous()
-            .with_custom_certificate_verifier(self.clone())
-            .with_no_client_auth())
+    /// Client settings that accept any certificate and record it.
+    pub fn config(&self) -> Result<ClientConfig, rustls::Error> {
+        self.0.clone().into_config()
     }
 
-    /// The leaf certificate seen in the handshake and whether it is publicly
-    /// trusted.
-    pub fn seen(&self) -> Option<(Vec<u8>, bool)> {
-        self.seen.lock().expect("lock is never poisoned").clone()
-    }
-}
-
-impl ServerCertVerifier for CaptureVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        server_name: &ServerName<'_>,
-        ocsp_response: &[u8],
-        now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        let public = self.webpki.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now).is_ok();
-        *self.seen.lock().expect("lock is never poisoned") = Some((end_entity.as_ref().to_vec(), public));
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider.signature_verification_algorithms.supported_schemes()
+    /// The leaf certificate seen in the handshake and whether it chains to a
+    /// public root.
+    pub fn seen(&self) -> Option<Seen> {
+        self.0.capture.as_ref().and_then(|c| c.lock().expect("lock is never poisoned").clone())
     }
 }
 

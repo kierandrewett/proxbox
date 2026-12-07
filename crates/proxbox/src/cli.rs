@@ -365,7 +365,7 @@ async fn fetch_certificate(base: &str) -> anyhow::Result<(Vec<u8>, bool)> {
             (ip.to_string(), rustls::pki_types::ServerName::IpAddress(std::net::IpAddr::V6(ip).into()))
         }
     };
-    let verifier = tls::CaptureVerifier::new()?;
+    let verifier = tls::CertificateCapture::new()?;
     let connector = tokio_rustls::TlsConnector::from(Arc::new(verifier.config()?));
     let tcp =
         tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect((connect_host.as_str(), port)))
