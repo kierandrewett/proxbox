@@ -123,6 +123,13 @@ apt-get remove -y -q 'linux-image-amd64' 'linux-image-6.*' os-prober || true
 update-grub
 # No LVM here: put box disks on the local directory storage.
 pvesm set local --content iso,vztmpl,backup,rootdir,images
+# The proxmox-ve package adds the subscription-only enterprise repository;
+# without a subscription `apt update` fails on it.
+for f in /etc/apt/sources.list.d/pve-enterprise.sources /etc/apt/sources.list.d/ceph.sources; do
+    if [ -f "$f" ] && ! grep -q '^Enabled:' "$f"; then
+        printf 'Enabled: no\n' >> "$f"
+    fi
+done
 EOF
     reboot_node
     # Proxmox rewrites /etc/network/interfaces on boot from its own pending
