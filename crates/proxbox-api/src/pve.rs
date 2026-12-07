@@ -206,6 +206,19 @@ impl Pve {
         Ok(map.get(path).map(|privs| privs.keys().cloned().collect()).unwrap_or_default())
     }
 
+    /// The live state of one container, such as `running` or `stopped`.
+    /// `/cluster/resources` is a cache that pvestatd refreshes every few
+    /// seconds, so right after a start or stop it can be wrong; this reads
+    /// the container itself.
+    pub async fn lxc_status(&self, node: &str, vmid: u32) -> Result<String, PveError> {
+        #[derive(Deserialize)]
+        struct Current {
+            status: String,
+        }
+        let current: Current = self.get(&format!("/nodes/{}/lxc/{vmid}/status/current", segment(node)), &[]).await?;
+        Ok(current.status)
+    }
+
     /// The next free guest ID.
     pub async fn next_id(&self) -> Result<u32, PveError> {
         let value: Value = self.get("/cluster/nextid", &[]).await?;

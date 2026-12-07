@@ -96,7 +96,7 @@ impl Worker {
         self.pve.wait_task(&self.node, &upid, Duration::from_secs(600)).await?;
         if let Err(e) = self.tag_and_start(&self.node, vmid, false, false).await {
             eprintln!("[create] box {id} did not start; removing VMID {vmid}: {}", e.message);
-            if let Err(cleanup) = self.destroy(&self.node, vmid, false).await {
+            if let Err(cleanup) = self.destroy(&self.node, vmid).await {
                 eprintln!("[create] cannot remove VMID {vmid}: {}", cleanup.message);
             }
             return Err(e);
@@ -160,7 +160,7 @@ impl Worker {
     async fn finish_existing(&self, resource: Resource) -> Result<BoxInfo, WorkerError> {
         let vmid = resource.vmid.unwrap_or_default();
         let node = resource.node.clone().unwrap_or_else(|| self.node.clone());
-        let running = resource.status.as_deref() == Some("running");
+        let running = self.pve.lxc_status(&node, vmid).await? == "running";
         self.tag_and_start(&node, vmid, resource.is_box(), running).await?;
         self.box_info(vmid).await
     }
@@ -221,16 +221,16 @@ impl Worker {
         if meta_of(&self.pve.lxc_config(&node, vmid).await?).is_none() {
             return Err(err(ErrorKind::Invalid, format!("VMID {vmid} has no proxbox metadata")));
         }
-        self.destroy(&node, vmid, resource.status.as_deref() == Some("running")).await?;
+        self.destroy(&node, vmid).await?;
         eprintln!("[delete] VMID {vmid}");
         Ok(())
     }
 
     /// Stops (if running) and removes a container with its disks. Callers
     /// check first that the container is a box.
-    async fn destroy(&self, node: &str, vmid: u32, running: bool) -> Result<(), WorkerError> {
+    async fn destroy(&self, node: &str, vmid: u32) -> Result<(), WorkerError> {
         let base = format!("/nodes/{}/lxc/{vmid}", segment(node));
-        if running {
+        if self.pve.lxc_status(node, vmid).await? == "running" {
             let upid: String = self.pve.post(&format!("{base}/status/stop"), &[]).await?;
             self.pve.wait_task(node, &upid, Duration::from_secs(120)).await?;
         }
@@ -249,18 +249,20 @@ impl Worker {
         let node = resource.node.clone().unwrap_or_default();
         let config = self.pve.lxc_config(&node, vmid).await?;
         let m = meta_of(&config).ok_or_else(|| err(ErrorKind::Failed, format!("VMID {vmid} lost its metadata")))?;
-        Ok(box_info(&resource, &m))
+        let status = self.pve.lxc_status(&node, vmid).await?;
+        Ok(box_info(&m, vmid, &node, &config, status))
     }
 }
 
-/// Builds the API view of a box.
-pub fn box_info(resource: &Resource, m: &BoxMeta) -> BoxInfo {
+/// Builds the API view of a box from its own config and live status, not
+/// from the cluster resource cache.
+pub fn box_info(m: &BoxMeta, vmid: u32, node: &str, config: &HashMap<String, Value>, status: String) -> BoxInfo {
     BoxInfo {
         id: m.id.clone(),
-        name: resource.name.clone().unwrap_or_default(),
-        vmid: resource.vmid.unwrap_or_default(),
-        node: resource.node.clone().unwrap_or_default(),
-        status: resource.status.clone().unwrap_or_default(),
+        name: config.get("hostname").and_then(Value::as_str).unwrap_or_default().to_owned(),
+        vmid,
+        node: node.to_owned(),
+        status,
         image: m.image.clone(),
         created: m.created,
         lease_until: (!m.keep).then_some(m.lease_until),

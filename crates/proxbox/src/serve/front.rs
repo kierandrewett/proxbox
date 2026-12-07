@@ -162,13 +162,20 @@ async fn whoami(State(state): State<AppState>, headers: HeaderMap) -> Result<Jso
     }))
 }
 
-/// The caller's boxes, read with the caller's own token.
+/// The caller's boxes, read with the caller's own token. The resource list
+/// finds them; name and status come from each container, because the list is
+/// a cache that lags behind starts and stops.
 async fn owned_boxes(caller: &Caller) -> Result<Vec<BoxInfo>, ApiError> {
     let mut boxes = Vec::new();
     for resource in caller.pve.guests().await?.into_iter().filter(Resource::is_box) {
         let (Some(node), Some(vmid)) = (&resource.node, resource.vmid) else { continue };
-        let config = match caller.pve.lxc_config(node, vmid).await {
-            Ok(config) => config,
+        let read = async {
+            let config = caller.pve.lxc_config(node, vmid).await?;
+            let status = caller.pve.lxc_status(node, vmid).await?;
+            Ok::<_, proxbox_api::pve::PveError>((config, status))
+        };
+        let (config, status) = match read.await {
+            Ok(found) => found,
             // The box went away or the caller may not read it: not theirs to list.
             Err(e) if matches!(e.status(), Some(403 | 404 | 500)) => continue,
             Err(e) => return Err(e.into()),
@@ -176,7 +183,7 @@ async fn owned_boxes(caller: &Caller) -> Result<Vec<BoxInfo>, ApiError> {
         if let Some(m) = meta_of(&config)
             && m.owner == caller.token_id
         {
-            boxes.push(box_info(&resource, &m));
+            boxes.push(box_info(&m, vmid, node, &config, status));
         }
     }
     boxes.sort_by_key(|b| b.created);
