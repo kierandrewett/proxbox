@@ -25,7 +25,7 @@ jobs:
     container: debian:bookworm
     steps:
       - run: apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates curl git cmake
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install Rust and cargo-deb
         run: |
           curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
