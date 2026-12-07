@@ -5,156 +5,221 @@ Status: draft for review. Nothing is implemented yet.
 ## Objective
 
 proxbox gives people and AI agents disposable Linux boxes on their own Proxmox
-nodes, through a small, script-friendly command surface:
+VE nodes, through a small, script-friendly command surface:
 
 ```text
 proxbox login URL
-proxbox create [--name N] [--cpu 2] [--mem 4] [--disk 12] [--image IMAGE] [--remote R] [--ttl 6h | --keep]
-proxbox exec ID [--root] [--timeout S] [--shell] -- COMMAND...
+proxbox create [--name N] [--cpu 2] [--mem 4] [--disk 12] [--image IMAGE] [--node NODE] [--ttl 6h | --keep]
+proxbox exec ID [--user U] [--timeout S] -- COMMAND...
 proxbox push ID LOCAL REMOTE
 proxbox pull ID REMOTE LOCAL
+proxbox shell ID
 proxbox delete ID
 proxbox list
 proxbox sweep
-proxbox shell ID
+proxbox mcp
 ```
 
 The same operations are MCP tools, so an AI agent with no local machine can use
 boxes through any MCP client or gateway.
 
-Success means: on a Proxmox VE 9 node, `create` returns an ID in under 30
+Success means: `apt install proxbox` on a Proxmox VE node and one `proxbox
+init` per cluster is the whole install. `create` returns an ID in under 30
 seconds from a cached image, `exec` behaves like a local command (output, exit
 code, no time cap), files move both ways with checksum verification, idle boxes
 are reaped, and an AI agent can do the same through MCP.
+
+## Principles
+
+- **One binary, one package.** `proxbox` is the node service, the CLI and the
+  MCP server. There is no separate server, helper, relay or guest agent.
+- **Every node is equal.** Each node runs the service. Any node accepts any
+  request and forwards it to the node that holds the box, as the Proxmox API
+  does. A standalone node is a cluster of one.
+- **Proxmox is the control plane.** Users, API tokens, permissions, pools,
+  certificates, cluster membership, networking, images and box state all come
+  from Proxmox. proxbox adds only what Proxmox cannot do: run commands and move
+  files inside a container.
+- **Nothing in the box.** Boxes run plain OCI images. proxbox reaches them from
+  the host.
 
 ## Non-goals
 
 - Saved environments, clone, or snapshot management. Reusable environments are
   OCI images built from Dockerfiles in CI.
 - Ansible recipes, desktops, VNC, port forwarding.
-- A relay service. The proxbox server reaches boxes on the node's private bridge.
-- Multi-node scheduling. One server per Proxmox node; the CLI talks to each.
+- Federation across separate Proxmox clusters. The CLI keeps one named context
+  (URL and token) per cluster and `--context` selects one.
+- Proxmox Datacenter Manager. Version 1.1.7 documents no container create or
+  destroy, so it cannot be a backend.
 - gVisor or VMs. Boxes are unprivileged LXC with resource caps.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  CLI["proxbox CLI"] -- "HTTPS + API key (private network)" --> API
-  AI["AI agent"] --> GW["MCP client or gateway"] -- "MCP + API key" --> MCP
-  subgraph node["Proxmox node"]
-    subgraph server["proxbox-server (user proxbox)"]
-      API["HTTP API"]
-      MCP["MCP endpoint"]
-      ST[("state dir: boxes/, events.jsonl, keys")]
-      CA["node CA"]
+  CLI["proxbox CLI"] -- "HTTPS + Proxmox API token" --> D1
+  AI["AI agent"] --> GW["MCP client or gateway"] -- "MCP over HTTPS" --> D1
+  subgraph cluster["Proxmox cluster (or one standalone node)"]
+    subgraph n1["node A"]
+      D1["proxbox serve"]
+      P1["Proxmox API"]
+      B1["box"]
     end
-    HELP["proxbox-helper (root, unix socket)"]
-    PVE["Proxmox API (scoped token)"]
-    BOX["box: unprivileged LXC<br/>PID 1 = proxbox-agent"]
+    subgraph n2["node B"]
+      D2["proxbox serve"]
+      B2["box"]
+    end
+    FS[("/etc/pve: users, tokens, pools,<br/>cluster CA, node certs, members,<br/>container configs, SDN")]
   end
-  MCP --> API
-  API --> ST
-  API --> PVE
-  API -- "typed requests" --> HELP
-  API -- "mTLS, private bridge" --> BOX
+  D1 -- "client's own token" --> P1
+  D1 -- "mTLS with node certs" --> D2
+  D1 -- "attach, files" --> B1
+  D2 -- "attach, files" --> B2
+  P1 --- FS
 ```
 
-| Component | Runs as | Holds | Responsibility |
-| --- | --- | --- | --- |
-| `proxbox` (CLI) | the user | server URLs and API keys, mode 600 | the commands above, streaming I/O |
-| `proxbox-server` | system user `proxbox` | PVE token, node CA key, API key hashes, state | API, MCP, lifecycle, reaper, agent proxy |
-| `proxbox-helper` | root | nothing secret | exactly two fixed actions (below) |
-| `proxbox-agent` | PID 1 in the box | its own server certificate | exec, files, sessions |
+### The service on a node
+
+`proxbox.service` runs `proxbox serve` on every Proxmox node. It mirrors the
+`pveproxy`/`pvedaemon` split inside one binary:
+
+| Process | Runs as | Does |
+| --- | --- | --- |
+| front | system user `proxbox` | TLS listener, authentication, routing, forwarding to other nodes, MCP endpoint, sessions |
+| worker | root, child of front over a socketpair | `attach`, `push`, `pull` into proxbox containers on this node; reaps this node's expired boxes |
+
+The worker accepts only typed requests for a VMID on its own node that is in the
+`proxbox` pool and carries the `proxbox` tag. It never runs a host command and
+never passes caller input through a shell.
+
+### Identity and permissions
+
+- **TLS:** the service uses the node's Proxmox certificate (the custom or ACME
+  certificate if set, else the one the cluster CA signed). Clients trust a node
+  the same way they trust its web UI.
+- **Clients:** authenticate with a Proxmox API token. The service checks it by
+  calling the local Proxmox API with that token, and makes lifecycle calls with
+  the same token. Proxmox enforces its own permissions and its task log names
+  the real user.
+- **Inside the box:** `exec`, `push`, `pull` and `shell` require `VM.Console` on
+  the container, the privilege Proxmox already uses for console access.
+- **Between nodes:** mTLS with each node's certificate, checked against the
+  cluster CA in `/etc/pve`. Peers come from the cluster member list.
+- **Setup:** `proxbox init` creates the `proxbox` pool, a `ProxboxUser` role
+  and the network once per cluster. Granting a user the role on
+  `/pool/proxbox` is all the access setup there is.
+
+### Box state
+
+The container's own Proxmox config is the only state:
+
+- tag `proxbox`, and membership of the `proxbox` pool;
+- one line in the description, `proxbox: {...}`, holding the owner (token ID),
+  request ID, image, lease expiry and keep flag.
+
+Proxmox replicates container configs across the cluster, so every node sees
+every box. There are no state files and no event log; the Proxmox task log
+records lifecycle actions. `create` is idempotent on the request ID: a retry
+finds the existing container by its description and continues from its
+current state.
 
 ### Box creation
 
-1. Server writes `boxes/ID.json` with state `creating` and appends to `events.jsonl`.
-2. Server makes sure the image digest has a cached template: Proxmox
-   `oci-registry-pull`, then a compatibility check once per digest.
-3. Server creates the LXC from the template on the proxbox bridge, with
-   `entrypoint=/usr/local/bin/proxbox-agent init`, caps from the request, and
-   metadata naming the box ID and owner. The container is not started.
-4. Server issues the box certificate from the node CA and asks the helper to
-   install the agent bundle.
-5. Server starts the container. The agent runs as PID 1, gets its address by
-   DHCP, and listens on the private bridge.
-6. Server connects with mTLS, checks the box identity, and sets state `ready`.
+1. Front picks a node: `--node`, else the node with the most free memory from
+   the cluster resource list.
+2. Ensures the image is cached on that node with Proxmox `oci-registry-pull`.
+3. Creates the container in the `proxbox` pool on the proxbox network, with
+   caps, tag and description, using the client's token.
+4. Starts it and waits for Proxmox to report it running.
 
-Any failure leaves the state file at the last completed step. `proxbox create`
-retries are idempotent on the request ID, and the server resumes from the state
-file. There is no separate repair command.
+### Exec, files and shell
 
-### State
-
-- `boxes/ID.json` is the only source of truth for a box. Every change writes a
-  temporary file, syncs it, renames it over the old one and syncs the
-  directory, under a per-box lock held by the server.
-- `events.jsonl` is an append-only audit log. The server never reads it to decide
-  anything, so a lost or partial line cannot change box state.
-- On start, the server reads every `boxes/*.json`, compares each with Proxmox by
-  VMID and proxbox metadata, and resumes any box left in `creating` or
-  `deleting`. A Proxmox container with proxbox metadata but no state file is
-  reported, never adopted or deleted automatically.
-
-### Helper contract
-
-The helper listens on a root-owned unix socket that only `proxbox` can open. It
-accepts exactly:
-
-| Request | Checks | Effect |
-| --- | --- | --- |
-| `install_agent { vmid, bundle }` | VMID exists, container is stopped, its description carries proxbox metadata, server state shows `creating` for that VMID; bundle has exactly `server.pem`, `server-key.pem`, `client-ca.pem` as PEM | Mounts the rootfs with `pct mount`, writes the agent binary from the helper's own copy and the three files to fixed paths with fixed modes, unmounts |
-| `apply_firewall { vmid }` | same ownership check | Writes the box firewall from a fixed template using only the VMID and its bridge address |
-
-No paths, file names, commands or rule text come from the caller.
+- **exec:** the worker attaches to the container's namespaces and cgroup (as
+  `lxc-attach` does) and runs argv directly with a clean environment. Output
+  and the exit code stream back over WebSocket.
+- **push, pull:** the worker enters the container's user and mount namespaces
+  (as `pct push` does), so paths, symlinks and file ownership resolve inside
+  the box. Transfers stream and end with a SHA-256 check.
+- **shell:** an attached process with a pty. The owning node keeps the pty for
+  10 minutes after a disconnect, so `proxbox shell ID` reattaches. Sessions do
+  not survive a service restart.
 
 ### Lifecycle and reaping
 
 ```mermaid
 stateDiagram-v2
   [*] --> creating
-  creating --> ready
+  creating --> running
   creating --> failed
   failed --> creating: create retried
-  ready --> deleting: delete, sweep, reaper
+  running --> deleting: delete, sweep, reaper
   failed --> deleting
   deleting --> [*]
 ```
 
 - **Activity** is a lease. Every `create`, `exec`, `push`, `pull` and `shell`
-  call renews the box's lease while it runs and at its end. A running `exec` or
-  attached `shell` holds the lease open. Processes inside the box do not count;
-  a detached job keeps its box only with `--keep`, `--ttl`, or `proxbox
-  keepalive ID`.
-- **Reaper** runs in the server. It deletes boxes whose lease expired (default 6
-  hours) unless marked `--keep`. It acts only on boxes in its own state with
-  proxbox metadata.
-- **Sweep** deletes every box owned by the caller's API key and nothing else.
-- Lease timestamps live in the server state dir on disk and survive restarts.
+  call renews it; a running `exec` or attached `shell` holds it open. Processes
+  inside the box do not count; a detached job keeps its box only with `--keep`
+  or `--ttl`.
+- Lease writes to the container description happen at most once a minute per
+  box, to keep cluster filesystem traffic low.
+- **Reaper:** each node's worker deletes its own boxes whose lease expired
+  (default 6 hours) unless marked keep. It touches only containers in the
+  `proxbox` pool with the `proxbox` tag.
+- **Sweep** deletes every box owned by the caller's token and nothing else.
 
-### Isolation and resources
+### Networking and isolation
 
 - Unprivileged LXC only. CPU and memory are cgroup caps, not reservations.
-- Private bridge with NAT and DHCP (Proxmox SDN zone). Box firewall allows
-  outbound internet and the server's agent port, and blocks the node, other
-  boxes, and private and VPN address ranges.
-- Each API key sees only its own boxes. Per-key quotas: box count and total
-  memory caps.
+- `proxbox init` creates a Proxmox SDN simple zone with SNAT and DHCP
+  (dnsmasq with Proxmox IPAM). SDN config is cluster-wide.
+- A datacenter firewall security group `proxbox` allows outbound internet and
+  blocks the nodes, other boxes, and private and VPN address ranges. Every box
+  gets it at creation.
+- Each token sees only its own boxes. Quotas: box count and total memory per
+  token.
 
 ### Protocols
 
-- CLI and MCP to server: HTTPS JSON; streams (`exec`, `shell`, `push`, `pull`)
-  over WebSocket.
-- Server to agent: HTTPS JSON and WebSocket over mTLS, node CA on both sides.
-- One version field; additive changes only within a major version; capabilities
-  are constants in `proxbox-proto`.
+- Client to node: HTTPS JSON; `exec`, `shell`, `push` and `pull` stream over
+  WebSocket. MCP over HTTP at `/mcp` on every node.
+- `proxbox mcp` runs the same tools over stdio for local MCP clients.
+- Node to node: the same API over mTLS.
+- One version field; additive changes only within a major version.
+
+## Packaging and install
+
+One Debian package, `proxbox`, for Debian 13 (Proxmox VE 9), amd64. It
+contains `/usr/bin/proxbox`, `proxbox.service`, shell completions and a man
+page. The unit starts only when `/etc/pve/local` exists, so the same package
+installs the CLI on any Debian machine. Static binaries are published for
+other Linux clients.
+
+CI builds the package with `cargo-deb`, adds it to an APT repository signed
+with a dedicated release key, and publishes that repository to GitHub Pages. A
+node install is:
+
+```sh
+curl -fsSL https://OWNER.github.io/proxbox/proxbox.gpg -o /usr/share/keyrings/proxbox.gpg
+cat > /etc/apt/sources.list.d/proxbox.sources <<'EOF'
+Types: deb
+URIs: https://OWNER.github.io/proxbox
+Suites: trixie
+Components: main
+Signed-By: /usr/share/keyrings/proxbox.gpg
+EOF
+apt update && apt install proxbox
+proxbox init    # once per cluster, on any node
+```
+
+Licence: AGPL-3.0.
 
 ## Tech stack
 
-Rust 2024 (1.95 or later). `tokio`, `axum` (server and agent),
-`reqwest` (PVE client, CLI), `tokio-tungstenite`, `rustls` with `rcgen`, `clap`,
-`serde`. MCP via the official Rust SDK (`rmcp`), to be confirmed in phase 4.
+Rust 2024 (1.95 or later). `tokio`, `axum`, `reqwest`, `tokio-tungstenite`,
+`rustls`, `clap`, `serde`, `nix` for namespaces and ptys. MCP via the official
+Rust SDK (`rmcp`), to be confirmed in phase 5. Packaging with `cargo-deb`.
 Task runner: `just`.
 
 ## Commands
@@ -162,61 +227,68 @@ Task runner: `just`.
 ```sh
 just check      # cargo fmt --check, cargo clippy --all-targets -D warnings
 just test       # cargo test --workspace
+just deb        # build the Debian package into target/debian/
 just e2e        # live run against a Proxmox node; writes an artifact under e2e-results/
 ```
 
 ## Project structure
 
 ```text
-crates/proxbox         CLI binary `proxbox`
-crates/proxbox-proto   shared API and agent types, version and capability constants
-crates/proxbox-server  server binary: API, MCP, lifecycle, reaper, PVE client
-crates/proxbox-helper  root helper binary
-crates/proxbox-agent   guest agent binary (static musl)
-deploy/                systemd units, SDN and firewall setup for a node
-docs/                  operator and user docs
+crates/proxbox         the binary: CLI, `serve`, `mcp`, `init`
+crates/proxbox-api     API types, PVE client, shared by every mode
+debian/                unit file, maintainer scripts, package metadata
+.github/workflows/     CI, package build, APT repository publish
+docs/                  install and user docs
 e2e/                   live end-to-end scenarios
 ```
 
 ## Code style
 
 Rust formatting from `rustfmt`, 4-space indent, ASCII comments, guard clauses.
-Errors: `anyhow` in binaries, `thiserror` in shared crates. Logs use prefix tags
-such as `[create]`, `[reaper]`, `[helper]`. One module per concern; no file over
-about 800 lines.
+Errors: `anyhow` in the binary, `thiserror` in `proxbox-api`. Logs use prefix
+tags such as `[create]`, `[reaper]`, `[worker]`. One module per concern; no
+file over about 800 lines.
 
 ## Testing strategy
 
-- End-to-end first: `just e2e` runs create, exec, push, pull, list, delete,
-  sweep and the reaper against a real node, and saves the command, environment
-  and result under `e2e-results/`.
-- Isolated tests only where a failure list was written first: helper request
-  validation, state transitions, lease expiry.
+- End-to-end first: `just e2e` installs the package on a test node, then runs
+  create, exec, push, pull, list, delete, sweep and the reaper, and saves the
+  command, environment and result under `e2e-results/`.
+- Isolated tests only where a failure list was written first: worker request
+  validation, description parsing, lease expiry.
 
 ## Boundaries
 
-- Always: keep the command surface stable; validate every helper request; keep the
-  PVE token and CA key on the node; commit in small working steps.
+- Always: keep the command surface stable; validate every worker request; act
+  only on containers in the `proxbox` pool with the `proxbox` tag; commit in
+  small working steps.
 - Ask first: new top-level commands, new dependencies beyond the stack above,
-  changes on a Proxmox node outside the proxbox SDN zone and the `proxbox` user,
-  publishing the repository.
-- Never: run untrusted input through a shell on the node, give the helper a
-  generic file or command action, touch guests that lack proxbox metadata.
+  changes on a Proxmox node outside what `proxbox init` creates, publishing a
+  release.
+- Never: run caller input through a host shell, give the worker a generic file
+  or command action, store credentials other than the CLI's own token.
 
 ## Phases
 
 | Phase | Delivers | Acceptance |
 | --- | --- | --- |
-| 1 | Server with API keys, PVE client, `create`, `list`, `delete` without the agent; CLI `login` | Live: create and delete a box on a test node from the CLI |
-| 2 | Agent as PID 1, helper `install_agent`, mTLS, `exec`, `push`, `pull` | Live: exec returns exit codes; a 100 MB push and pull match checksums |
-| 3 | Leases, reaper, `sweep`, `--keep`, `--ttl`, quotas | Live: an idle box is reaped; a box with an open exec is not |
-| 4 | MCP endpoint over the same API | An AI agent creates, execs in and deletes a box through an MCP client |
-| 5 | `shell` with persistent sessions; helper `apply_firewall` | Live: shell survives reconnect; box cannot reach the node or private ranges |
+| 1 | Workspace, Debian package, signed APT repo on GitHub Pages, `serve` with token auth, `init`, `create`, `list`, `delete`, CLI `login` | `apt install proxbox` on a test node from the published repo; create and delete a box from another machine |
+| 2 | Worker process, `exec`, `push`, `pull` | Exec returns exit codes; a 100 MB push and pull match checksums |
+| 3 | Leases, reaper, `sweep`, `--keep`, `--ttl`, quotas, firewall group | An idle box is reaped; a box with an open exec is not; a box cannot reach the node |
+| 4 | Forwarding between nodes, placement | On a two-node cluster, exec through node A into a box on node B |
+| 5 | MCP at `/mcp` and `proxbox mcp` | An AI agent creates, execs in and deletes a box through an MCP client |
+| 6 | `shell` with reattach | A shell survives a client reconnect |
 
 ## Open questions
 
 1. Name: `proxbox` is free on crates.io, but an unrelated NetBox plugin uses
    the same name. Keep it or pick another?
-2. Image registry for built images: a public registry or a self-hosted one.
-3. Persistent `/work` volume per box or per project: now or later.
-4. Server exposure: private network only, or also behind a public HTTPS proxy.
+2. PID 1 for images with no init: use the image's own long-running command, or
+   bind-mount a tiny static init from the host read-only. To verify in phase 1.
+3. Quota settings live cluster-wide: check whether the cluster filesystem
+   accepts a `proxbox.cfg`, else keep them in the role and pool. To verify in
+   phase 1.
+4. Listen port: a fixed default next to the Proxmox ports, to be checked for
+   conflicts.
+5. Persistent `/work` volume per box or per project: now or later.
+6. A two-node test cluster for phase 4.
