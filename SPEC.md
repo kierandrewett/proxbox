@@ -1,10 +1,9 @@
 # Spec: proxbox
 
-Status: phases 1 to 4 are released as 0.3.0 (install, `init`, `login`,
+Status: phases 1 to 5 are released as 0.4.0 (install, `init`, `login`,
 `create`, `list`, `delete`, `exec`, `push`, `pull`, leases, reaper, `sweep`,
 quotas, firewall groups, forwarding between nodes, placement, quotas across a
-cluster). Phase 5 (MCP at `/mcp` and `proxbox mcp`) is implemented. Phase 6
-is not started.
+cluster, MCP at `/mcp` and `proxbox mcp`). Phase 6 (`shell`) is not started.
 
 ## Objective
 
@@ -285,26 +284,37 @@ stateDiagram-v2
 ## Packaging and install
 
 One Debian package, `proxbox`, for Debian 13 (Proxmox VE 9), amd64. It
-contains `/usr/bin/proxbox`, `proxbox.service`, shell completions and a man
-page. The unit starts only when `/etc/pve/local` exists, so the same package
-installs the CLI on any Debian machine. Static binaries are published for
-other Linux clients.
+contains `/usr/bin/proxbox`, `proxbox.service` and the README. The unit
+starts only when `/etc/pve/local` exists, so the same package installs the
+CLI on any Debian machine.
 
-CI builds the package with `cargo-deb`, adds it to an APT repository signed
-with a dedicated release key, and publishes that repository to GitHub Pages. A
-node install is:
+A release tag makes CI build the package with `cargo-deb` on Debian 12, so
+the binary runs on glibc 2.36 and later. CI attaches the package and a client
+tarball (`proxbox-VERSION-x86_64-linux-gnu.tar.gz` with its SHA-256) to the
+GitHub release. It republishes GitHub Pages with the APT repository, signed
+with a dedicated release key and holding every released package, and with
+`install.sh`, which installs the latest client tarball into `~/.local/bin`
+after checking its SHA-256.
+
+A node install is:
 
 ```sh
-curl -fsSL https://OWNER.github.io/proxbox/proxbox.gpg -o /usr/share/keyrings/proxbox.gpg
+curl -fsSL https://kierandrewett.github.io/proxbox/proxbox.gpg -o /usr/share/keyrings/proxbox.gpg
 cat > /etc/apt/sources.list.d/proxbox.sources <<'EOF'
 Types: deb
-URIs: https://OWNER.github.io/proxbox
+URIs: https://kierandrewett.github.io/proxbox
 Suites: trixie
 Components: main
 Signed-By: /usr/share/keyrings/proxbox.gpg
 EOF
-apt update && apt install proxbox
+apt update && apt install proxbox skopeo dnsmasq
 proxbox init    # once per cluster, on any node
+```
+
+A client install on other Linux machines is:
+
+```sh
+curl -fsSL https://kierandrewett.github.io/proxbox/install.sh | sh
 ```
 
 Licence: AGPL-3.0.
