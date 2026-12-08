@@ -15,8 +15,9 @@ itself provides users, API tokens, permissions, certificates, networking,
 image pulls and box state, so there is no separate server, database or agent
 inside the boxes.
 
-Status: early. Box create, list, delete, exec, push and pull work. Idle
-reaping, multi-node forwarding and MCP come next; see [SPEC.md](SPEC.md).
+Status: early. Box create, list, delete, exec, push and pull work, with idle
+reaping, `sweep`, quotas and firewall isolation. Multi-node forwarding and MCP
+come next; see [SPEC.md](SPEC.md).
 
 ---
 
@@ -35,6 +36,8 @@ Signed-By: /usr/share/keyrings/proxbox.gpg
 EOF
 apt update && apt install proxbox skopeo dnsmasq
 systemctl disable --now dnsmasq   # Proxmox SDN starts its own dnsmasq per network
+# Boxes reach the internet through NAT, which needs IPv4 forwarding.
+echo net.ipv4.ip_forward=1 > /etc/sysctl.d/90-proxbox.conf && sysctl --system
 ```
 
 Then, once per cluster, on any one node:
@@ -52,10 +55,25 @@ proxbox init
 | user `proxbox@pve` and its token | the only identity that creates and deletes boxes |
 | role `ProxboxService` | the service token's permissions, on the pool, storages, network and nodes |
 | SDN zone `proxbox`, VNet `proxbr0` | private box network with NAT and DHCP |
+| firewall group `proxbox` | every box gets it: outbound internet only, nothing to private, VPN or link-local ranges |
+| firewall group `proxbox-host`, first datacenter rule | nodes drop traffic from boxes, except DHCP |
 | `/etc/pve/priv/proxbox/` | service token and settings, shared by all cluster nodes |
 
 Options: `--rootfs-storage` (default `local-lvm`), `--image-storage` (default
 `local`), `--subnet` (default `10.248.0.0/24`), `--dns` (default `1.1.1.1`).
+
+Box isolation needs the datacenter firewall on, and Proxmox has it off by
+default. `init` stops if it is off, because turning it on changes the whole
+cluster: with no incoming policy set, Proxmox drops traffic to the nodes that
+no rule allows, and firewall rules other guests already have start to apply.
+Turn it on under Datacenter > Firewall > Options, or run `proxbox init
+--enable-firewall`, which also sets the incoming policy to ACCEPT if none is
+set. `create` refuses to make a box while the firewall is off.
+
+Quotas and limits are in `/etc/pve/priv/proxbox/config.toml`; restart
+`proxbox.service` on each node after changing it. The defaults allow 10 boxes
+and 64 GB of memory per API token (`max_boxes_per_token`,
+`max_mem_gb_per_token`).
 
 ## Give a user access
 
@@ -79,7 +97,18 @@ proxbox exec build -- sh -c 'apt-get update && apt-get install -y make'
 proxbox push build ./src.tar.gz /root/
 proxbox pull build /root/out.bin ./out.bin
 proxbox delete build
+proxbox sweep                     # delete all your boxes
 ```
+
+A box is deleted after it has been idle for its lease: 6 hours unless
+`create --ttl 30m|2h|3d` says otherwise, or never with `create --keep`. Every
+`create`, `exec`, `push` and `pull` restarts the lease, and a running `exec`
+keeps the box. Processes you leave running in the box do not count. `list`
+shows the idle time left. `sweep` deletes every box of your API token and asks
+first at a terminal; `--yes` skips the question.
+
+Boxes reach the internet but not the Proxmox nodes, other boxes, or private,
+VPN and link-local addresses, and nothing can connect into a box.
 
 `exec` runs the command directly, not through a shell, as root unless
 `--user NAME|UID` says otherwise, in `/`, with the image's environment plus

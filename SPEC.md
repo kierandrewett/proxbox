@@ -1,8 +1,9 @@
 # Spec: proxbox
 
 Status: phase 1 is released as 0.1.1 (install, `init`, `login`, `create`,
-`list`, `delete`). Phase 2 (`exec`, `push`, `pull`) is implemented. Phases 3
-to 6 are not started.
+`list`, `delete`). Phase 2 (`exec`, `push`, `pull`) and phase 3 (leases,
+reaper, `sweep`, quotas, firewall group) are implemented. Phases 4 to 6 are
+not started.
 
 ## Objective
 
@@ -196,23 +197,47 @@ stateDiagram-v2
   call renews it; a running `exec` or attached `shell` holds it open. Processes
   inside the box do not count; a detached job keeps its box only with `--keep`
   or `--ttl`.
-- Lease writes to the container description happen at most once a minute per
-  box, to keep cluster filesystem traffic low.
-- **Reaper:** each node's worker deletes its own boxes whose lease expired
-  (default 6 hours) unless marked keep. It touches only containers in the
-  `proxbox` pool with the `proxbox` tag.
+- Lease writes to the container description happen only when they move the
+  lease end by at least a minute, so a busy box causes at most one write a
+  minute. The worker also keeps the last use of each box, and its running
+  calls, in memory; the reaper takes the later of the two, so a box used
+  since the last write is never reaped early. After a service restart only
+  the description counts, which can be up to a minute behind.
+- The lease length is stored with the box (`ttl_secs`, default 6 hours,
+  between 1 minute and 30 days). Boxes made by 0.1 have no such field; their
+  length is the gap between creation and their first lease end.
+- **Reaper:** every 30 seconds, each node's worker deletes its own boxes whose
+  lease expired, unless marked keep or busy. It touches only containers in the
+  `proxbox` pool with the `proxbox` tag and valid metadata.
 - **Sweep** deletes every box owned by the caller's token and nothing else.
+  Until phase 4, boxes on other nodes are reported, not deleted.
 
 ### Networking and isolation
 
 - Unprivileged LXC only. CPU and memory are cgroup caps, not reservations.
 - `proxbox init` creates a Proxmox SDN simple zone with SNAT and DHCP
-  (dnsmasq with Proxmox IPAM). SDN config is cluster-wide.
+  (dnsmasq with Proxmox IPAM). SDN config is cluster-wide. SNAT needs
+  `net.ipv4.ip_forward=1` on every node; SDN turns forwarding on for the box
+  bridge only (checked on Proxmox VE 9.3), so `init` refuses to run without
+  it and the service logs a warning at start.
 - A datacenter firewall security group `proxbox` allows outbound internet and
-  blocks the nodes, other boxes, and private and VPN address ranges. Every box
-  gets it at creation.
-- Each token sees only its own boxes. Quotas: box count and total memory per
-  token.
+  blocks private, shared (`100.64.0.0/10`, used by Tailscale), link-local and
+  IPv6 unique local ranges, so the nodes' private addresses, other boxes and
+  home or VPN networks are out of reach. DNS to the configured server is
+  allowed first. Every box gets the group at creation, with incoming and
+  outgoing policy DROP, so nothing reaches a box from outside.
+- A second group, `proxbox-host`, is the first datacenter rule. It makes
+  every node drop traffic from the box subnet except DHCP, so a node's public
+  addresses are out of reach too.
+- Proxmox applies guest firewall rules only while the datacenter firewall is
+  on (checked on Proxmox VE 9.3). `init` stops when it is off, unless run with
+  `--enable-firewall`, which turns it on and sets the incoming policy to
+  ACCEPT when none is set, so traffic to the nodes is filtered as before. The
+  worker refuses to create a box while it is off.
+- Each token sees only its own boxes. Quotas per token: box count (default
+  10) and total memory (default 64 GB), in the cluster settings. The worker
+  checks them under a per-token lock, so two creates on one node cannot both
+  pass. Until phase 4 the lock is per node.
 
 ### Protocols
 
