@@ -189,7 +189,9 @@ fn push_in(
         unsafe { libc::unlinkat(dir, temp_c.as_ptr(), 0) };
     };
 
-    let copied = digest::copy_sha256(&mut data, &mut file);
+    // Read at most one byte past the declared size: enough to see that the
+    // client sent too much, without letting it fill the box's disk.
+    let copied = digest::copy_sha256(&mut (&mut data).take(size.saturating_add(1)), &mut file);
     let (written, received_sha) = match copied {
         Ok(done) => done,
         Err(e) => {
