@@ -346,6 +346,13 @@ export PROXBOX_CONTEXT=e2e
     || check "sweep kept another token's box" fail
 PROXBOX_CONTEXT=e2e-other "$CLI" delete "$OTHER" >>"$LOG" 2>&1 || true
 
+log "MCP: an agent's client creates, runs commands in and deletes a box"
+. e2e/mcp-lib.sh
+echo "cat /etc/pve/pve-root-ca.pem" | $E2E_ROOT 2>>"$LOG" > "$WORK/ca.pem"
+mcp_guards mcp "$E2E_URL" "$E2E_USER!$TOKEN_NAME=$SECRET"
+mcp_client "mcp stdio" "$WORK/ca.pem" stdio "$CLI"
+mcp_client "mcp http" "$WORK/ca.pem" http "$E2E_URL/mcp" "$E2E_USER!$TOKEN_NAME=$SECRET"
+
 log "remove the test tokens"
 remove_token "$TOKEN_NAME"
 remove_token "$OTHER_TOKEN"

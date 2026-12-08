@@ -260,6 +260,13 @@ log "sweep through node A deletes boxes on both nodes"
 COUNT="$("$CLI" list --json 2>>"$LOG" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')" || COUNT="?"
 [ "$COUNT" = 0 ] && check "sweep through node A deleted every box" ok || check "sweep left $COUNT boxes" fail
 
+log "MCP through node A: an agent's client uses a box on node B"
+. e2e/mcp-lib.sh
+echo "cat /etc/pve/pve-root-ca.pem" | $E2E_ROOT_A 2>>"$LOG" > "$WORK/ca.pem"
+mcp_guards "mcp via A" "$E2E_URL_A" "$E2E_USER!$TOKEN_NAME=$SECRET"
+mcp_client "mcp http via A" "$WORK/ca.pem" http "$E2E_URL_A/mcp" "$E2E_USER!$TOKEN_NAME=$SECRET" --node "$NODE_B"
+mcp_client "mcp stdio via A" "$WORK/ca.pem" stdio "$CLI" --node "$NODE_B"
+
 log "remove the test token"
 echo "pveum acl delete /pool/proxbox --roles ProxboxUser --tokens '$E2E_USER!$TOKEN_NAME'; pveum user token remove $E2E_USER $TOKEN_NAME" \
     | on_a
