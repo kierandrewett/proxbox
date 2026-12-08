@@ -18,6 +18,7 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{Mutex, oneshot};
 
+use super::cluster::Member;
 use super::fdpass::FdSender;
 use crate::settings::Settings;
 
@@ -31,6 +32,10 @@ pub struct FrontInit {
     pub tls_key_pem: String,
     /// Fingerprint of the certificate the local Proxmox API serves.
     pub pve_fingerprint: String,
+    /// The node certificate the cluster CA signed, and its key. The front
+    /// presents it when it forwards a request to another node.
+    pub peer_cert_pem: String,
+    pub peer_key_pem: String,
 }
 
 /// The only actions the worker takes for the front.
@@ -65,6 +70,10 @@ pub enum WorkerOp {
     Cancel {
         id: u64,
     },
+    /// The cluster's nodes, their addresses and certificate fingerprints.
+    Members,
+    /// The online node with the most free memory, for a new box.
+    Place,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -81,6 +90,8 @@ pub enum WorkerReply {
     Exited { code: i32, timed_out: bool },
     Transferred { path: String, size: u64, sha256: String, mode: u32 },
     Cancelled,
+    Members(Vec<Member>),
+    Placed { node: String },
 }
 
 /// Why a worker request failed. `kind` lets the front choose an HTTP status.
@@ -97,6 +108,9 @@ pub enum ErrorKind {
     NotFound,
     /// The caller reached a quota.
     Quota,
+    /// The request clashes with one in progress, such as a create retried
+    /// before the first attempt finished.
+    Conflict,
     Failed,
 }
 

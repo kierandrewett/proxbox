@@ -233,6 +233,15 @@ impl Pve {
             message: format!("unexpected value {value}"),
         })
     }
+
+    /// True when no guest has `vmid`. Proxmox answers 400 for a taken ID.
+    pub async fn id_is_free(&self, vmid: u32) -> Result<bool, PveError> {
+        match self.get::<Value>("/cluster/nextid", &[("vmid", vmid.to_string())]).await {
+            Ok(_) => Ok(true),
+            Err(e) if e.status() == Some(400) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 /// Builds a readable message from a Proxmox error body.

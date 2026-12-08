@@ -429,7 +429,7 @@ async fn fetch_certificate(base: &str) -> anyhow::Result<(Vec<u8>, bool)> {
 }
 
 /// Opens TCP and TLS to the node at `base` with `config`.
-async fn connect_tls(
+pub(crate) async fn connect_tls(
     base: &str,
     config: Arc<rustls::ClientConfig>,
 ) -> anyhow::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {

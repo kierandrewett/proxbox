@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use sha2::{Digest, Sha256};
 
@@ -41,14 +41,14 @@ pub type Seen = (Vec<u8>, bool);
 
 /// Decides whether to trust a server certificate.
 ///
-/// - Pinned: trust the certificate with `fingerprint`, or, when `webpki` is
-///   set, any certificate that chains to a public root.
+/// - Pinned: trust a certificate with one of `fingerprints`, or, when
+///   `webpki` is set, any certificate that chains to a public root.
 /// - Capture: record the certificate and whether it is publicly trusted,
 ///   then accept it. Only `proxbox login` uses this, to show the fingerprint
 ///   before anything is sent.
 #[derive(Debug)]
 struct Verifier {
-    fingerprint: Option<String>,
+    fingerprints: Vec<String>,
     webpki: Option<Arc<WebPkiServerVerifier>>,
     capture: Option<Mutex<Option<Seen>>>,
     provider: Arc<CryptoProvider>,
@@ -73,9 +73,7 @@ impl ServerCertVerifier for Verifier {
             *capture.lock().expect("lock is never poisoned") = Some((end_entity.as_ref().to_vec(), trusted));
             return Ok(ServerCertVerified::assertion());
         }
-        if let Some(expected) = &self.fingerprint
-            && fingerprint(end_entity.as_ref()) == *expected
-        {
+        if self.fingerprints.contains(&fingerprint(end_entity.as_ref())) {
             return Ok(ServerCertVerified::assertion());
         }
         public().unwrap_or_else(|| {
@@ -110,7 +108,7 @@ impl ServerCertVerifier for Verifier {
 }
 
 impl Verifier {
-    fn new(fingerprint: Option<String>, use_webpki: bool, capture: bool) -> Result<Self, rustls::Error> {
+    fn new(fingerprints: Vec<String>, use_webpki: bool, capture: bool) -> Result<Self, rustls::Error> {
         let provider = provider();
         let webpki = if use_webpki {
             let mut roots = rustls::RootCertStore::empty();
@@ -122,7 +120,7 @@ impl Verifier {
         } else {
             None
         };
-        Ok(Self { fingerprint, webpki, capture: capture.then(Mutex::default), provider })
+        Ok(Self { fingerprints, webpki, capture: capture.then(Mutex::default), provider })
     }
 
     fn into_config(self: Arc<Self>) -> Result<ClientConfig, rustls::Error> {
@@ -136,14 +134,30 @@ impl Verifier {
 
 /// Client settings that trust only the pinned certificate.
 pub fn pinned_config(fingerprint: &str) -> Result<ClientConfig, rustls::Error> {
-    Arc::new(Verifier::new(Some(fingerprint.to_owned()), false, false)?).into_config()
+    Arc::new(Verifier::new(vec![fingerprint.to_owned()], false, false)?).into_config()
 }
 
 /// Client settings that trust the pinned certificate or any certificate that
 /// chains to a public root, so a node that later moves to a public
 /// certificate keeps working.
 pub fn pinned_or_public_config(fingerprint: Option<&str>) -> Result<ClientConfig, rustls::Error> {
-    Arc::new(Verifier::new(fingerprint.map(str::to_owned), true, false)?).into_config()
+    Arc::new(Verifier::new(fingerprint.map(str::to_owned).into_iter().collect(), true, false)?).into_config()
+}
+
+/// Client settings for one node calling another: trust only the peer's
+/// certificates named by `fingerprints`, and present `cert_chain` so the
+/// peer can tell the call comes from a cluster node.
+pub fn peer_config(
+    fingerprints: Vec<String>,
+    cert_chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<ClientConfig, rustls::Error> {
+    let verifier = Arc::new(Verifier::new(fingerprints, false, false)?);
+    ClientConfig::builder_with_provider(verifier.provider.clone())
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_client_auth_cert(cert_chain, key)
 }
 
 /// Records the certificate a server presents, for `proxbox login`.
@@ -151,7 +165,7 @@ pub struct CertificateCapture(Arc<Verifier>);
 
 impl CertificateCapture {
     pub fn new() -> Result<Self, rustls::Error> {
-        Ok(Self(Arc::new(Verifier::new(None, true, true)?)))
+        Ok(Self(Arc::new(Verifier::new(Vec::new(), true, true)?)))
     }
 
     /// Client settings that accept any certificate and record it.

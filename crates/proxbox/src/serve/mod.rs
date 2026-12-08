@@ -8,7 +8,9 @@
 
 mod attach;
 mod boxfs;
+pub mod cluster;
 mod fdpass;
+mod forward;
 pub mod front;
 pub mod ipc;
 mod lease;
@@ -55,15 +57,17 @@ pub async fn run() -> anyhow::Result<()> {
         );
     }
 
-    let (cert_path, key_path) = if Path::new(paths::PVEPROXY_CERT).exists() {
-        (paths::PVEPROXY_CERT, paths::PVEPROXY_KEY)
-    } else {
-        (paths::PVE_CERT, paths::PVE_KEY)
-    };
+    let (cert_path, key_path) = served_certificate();
     let tls_cert_pem = std::fs::read_to_string(cert_path).with_context(|| format!("cannot read {cert_path}"))?;
     let tls_key_pem = std::fs::read_to_string(key_path).with_context(|| format!("cannot read {key_path}"))?;
     // pveproxy serves the same certificate, so its fingerprint pins the local API.
     let pve_fingerprint = leaf_fingerprint(&tls_cert_pem).with_context(|| format!("no certificate in {cert_path}"))?;
+    // Calls to other nodes present the certificate the cluster CA signed.
+    let peer_cert_pem =
+        std::fs::read_to_string(paths::PVE_CERT).with_context(|| format!("cannot read {}", paths::PVE_CERT))?;
+    let peer_key_pem =
+        std::fs::read_to_string(paths::PVE_KEY).with_context(|| format!("cannot read {}", paths::PVE_KEY))?;
+    let loaded = [(cert_path, Some(pve_fingerprint.clone())), (paths::PVE_CERT, leaf_fingerprint(&peer_cert_pem))];
 
     let pve = Pve::connect(paths::PVE_API, &pve_fingerprint, format!("PVEAPIToken={token}"))?;
     let inbox = Arc::new(fdpass::FdInbox::new());
@@ -81,12 +85,22 @@ pub async fn run() -> anyhow::Result<()> {
     });
     tokio::spawn(worker.clone().reap_forever());
 
-    let init = FrontInit { node: node.clone(), settings, tls_cert_pem, tls_key_pem, pve_fingerprint };
+    let init = FrontInit {
+        node: node.clone(),
+        settings,
+        tls_cert_pem,
+        tls_key_pem,
+        pve_fingerprint,
+        peer_cert_pem,
+        peer_key_pem,
+    };
     ipc::write_line(&mut writer, &init).await?;
     let writer = Arc::new(Mutex::new(writer));
     eprintln!("[serve] node {node}: worker ready");
 
     let mut term = signal(SignalKind::terminate())?;
+    let changed = certificate_changed(loaded);
+    tokio::pin!(changed);
     loop {
         tokio::select! {
             request = ipc::read_line::<ipc::WorkerRequest>(&mut reader) => {
@@ -106,10 +120,47 @@ pub async fn run() -> anyhow::Result<()> {
             status = front.wait() => {
                 bail!("the front exited: {}", status?);
             }
+            path = &mut changed => {
+                // Other nodes pin the certificates /etc/pve lists, so serving
+                // an old one breaks forwarding. systemd starts the service
+                // again with the new one.
+                let _ = front.start_kill();
+                bail!("{path} changed; stopping so the service restarts with it");
+            }
             _ = term.recv() => {
                 eprintln!("[serve] stopping");
                 let _ = front.start_kill();
                 return Ok(());
+            }
+        }
+    }
+}
+
+/// The certificate and key pveproxy serves, and so does proxbox: the custom
+/// one if set, else the one the cluster CA signed.
+fn served_certificate() -> (&'static str, &'static str) {
+    if Path::new(paths::PVEPROXY_CERT).exists() {
+        (paths::PVEPROXY_CERT, paths::PVEPROXY_KEY)
+    } else {
+        (paths::PVE_CERT, paths::PVE_KEY)
+    }
+}
+
+/// Resolves with the path of the first certificate that no longer matches
+/// what the service loaded at start: renewed, replaced, or a custom one set.
+/// Checked once a minute.
+async fn certificate_changed(loaded: [(&'static str, Option<String>); 2]) -> &'static str {
+    let mut tick = tokio::time::interval(Duration::from_secs(60));
+    tick.tick().await;
+    loop {
+        tick.tick().await;
+        if served_certificate().0 != loaded[0].0 {
+            return served_certificate().0;
+        }
+        for (path, fingerprint) in &loaded {
+            let now = std::fs::read_to_string(path).ok().and_then(|pem| leaf_fingerprint(&pem));
+            if now != *fingerprint {
+                return path;
             }
         }
     }
@@ -154,22 +205,25 @@ fn node_name() -> anyhow::Result<String> {
     name.with_context(|| format!("{} points to {}, not a node directory", paths::PVE_LOCAL, target.display()))
 }
 
-/// Waits until `proxbox init` has written the service token. In a cluster,
-/// nodes installed before `init` ran pick the token up here.
+/// Waits until `proxbox init` has finished: it writes the service token
+/// first and the settings last. In a cluster, nodes installed before `init`
+/// ran pick both up here; a node that read the token before the settings
+/// existed would run with default settings.
 async fn wait_for_token() -> anyhow::Result<String> {
     let mut told = false;
     loop {
-        match std::fs::read_to_string(paths::SERVICE_TOKEN) {
-            Ok(token) => return Ok(token.trim().to_owned()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if !told {
-                    eprintln!("[serve] waiting for the service token; run `proxbox init` on any node");
-                    told = true;
-                }
-                tokio::time::sleep(Duration::from_secs(10)).await;
+        if Path::new(paths::CLUSTER_CONFIG).exists() {
+            match std::fs::read_to_string(paths::SERVICE_TOKEN) {
+                Ok(token) => return Ok(token.trim().to_owned()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("cannot read {}", paths::SERVICE_TOKEN)),
             }
-            Err(e) => return Err(e).with_context(|| format!("cannot read {}", paths::SERVICE_TOKEN)),
         }
+        if !told {
+            eprintln!("[serve] waiting for the service token and settings; run `proxbox init` on any node");
+            told = true;
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
     }
 }
 

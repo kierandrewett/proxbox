@@ -29,6 +29,21 @@ pub const PVE_API: &str = "https://127.0.0.1:8006";
 /// Datacenter firewall config, shared by every cluster node.
 pub const CLUSTER_FIREWALL: &str = "/etc/pve/firewall/cluster.fw";
 
+/// Cluster members with their addresses, kept by the cluster filesystem.
+pub const PVE_MEMBERS: &str = "/etc/pve/.members";
+
+/// One directory per node, holding that node's certificates.
+pub const PVE_NODES: &str = "/etc/pve/nodes";
+
+/// Proxmox cluster locks: `mkdir` there is atomic across the cluster, and
+/// the cluster filesystem drops a lock it has known for 120 seconds when a
+/// waiter asks.
+pub const CLUSTER_LOCKS: &str = "/etc/pve/priv/lock";
+
+/// Boxes being created, one file per VMID, so a quota check on any node
+/// counts them before their containers exist.
+pub const RESERVATIONS: &str = "/etc/pve/priv/proxbox/reservations";
+
 /// System user that runs the network-facing half of `proxbox serve`.
 pub const SERVICE_USER: &str = "proxbox";
 

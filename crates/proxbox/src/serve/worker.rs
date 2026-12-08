@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use proxbox_api::meta::{self, BoxMeta};
-use proxbox_api::pve::{Pve, Resource, segment};
+use proxbox_api::pve::{Pve, PveError, Resource, segment};
 use proxbox_api::types::{BoxInfo, CreateRequest, ExecRequest, FIREWALL_GROUP, POOL, PullRequest, PushRequest, TAG};
 use serde::Deserialize;
 use serde_json::Value;
@@ -15,6 +15,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
 
 use super::attach;
 use super::boxfs::{self, BoxRoot, Transferred};
+use super::cluster::{self, CreateLock, Reservation};
 use super::fdpass::{self, FdInbox};
 use super::ipc::{ErrorKind, WorkerError, WorkerOp, WorkerReply, err};
 use super::lease::{Activity, Seen};
@@ -34,8 +35,6 @@ pub struct Worker {
     settings: Settings,
     /// One lock per image, so two creates never pull the same image at once.
     image_locks: KeyedLocks,
-    /// One lock per owner, so two creates cannot both pass the quota check.
-    owner_locks: KeyedLocks,
     /// Descriptors the front passed for streaming requests.
     fds: Arc<FdInbox>,
     /// Running execs by request ID, to stop them on `Cancel`.
@@ -58,6 +57,14 @@ struct Owned {
     memory_mb: u64,
 }
 
+/// What a create finds under the cluster lock.
+enum Slot {
+    /// The box an earlier attempt of the same request made.
+    Existing(Resource),
+    /// A VMID reserved for a new box.
+    Reserved(u32),
+}
+
 /// One async lock per key, made on first use.
 #[derive(Default)]
 struct KeyedLocks(Mutex<HashMap<String, Arc<Mutex<()>>>>);
@@ -76,7 +83,6 @@ impl Worker {
             node,
             settings,
             image_locks: KeyedLocks::default(),
-            owner_locks: KeyedLocks::default(),
             fds,
             execs: std::sync::Mutex::default(),
             activity: Arc::default(),
@@ -96,7 +102,23 @@ impl Worker {
                 }
                 Ok(WorkerReply::Cancelled)
             }
+            WorkerOp::Members => cluster::members(&self.node).map(WorkerReply::Members).map_err(WorkerError::from),
+            WorkerOp::Place => self.place().await.map(|node| WorkerReply::Placed { node }),
         }
+    }
+
+    /// The online node with the most free memory. The local node wins a tie,
+    /// so a cluster of one never forwards.
+    async fn place(&self) -> Result<String, WorkerError> {
+        let nodes: Vec<Resource> = self.pve.get("/cluster/resources", &[("type", "node".into())]).await?;
+        let free = |r: &Resource| r.maxmem.unwrap_or(0).saturating_sub(r.mem.unwrap_or(0));
+        nodes
+            .iter()
+            .filter(|r| r.kind == "node" && r.status.as_deref() == Some("online"))
+            .filter_map(|r| r.node.as_ref().map(|name| (free(r), *name == self.node, name)))
+            .max()
+            .map(|(_, _, name)| name.clone())
+            .ok_or_else(|| err(ErrorKind::Failed, "Proxmox lists no online node"))
     }
 
     async fn exec(&self, id: u64, vmid: u32, request: &ExecRequest) -> Result<WorkerReply, WorkerError> {
@@ -278,20 +300,29 @@ impl Worker {
         }
         let template = self.ensure_image(&plan.image).await?;
 
-        // The owner lock covers the request check, the quota check and the
-        // container create, so two requests cannot both see room for one box.
-        let owner_lock = self.owner_locks.lock(owner).await;
-        let mut owned = self.owned_by(owner).await?;
-        // A retry of a request that already made a box continues with that box.
-        if let Some(i) = owned.iter().position(|o| o.meta.request_id == request.request_id) {
-            drop(owner_lock);
-            return self.finish_existing(owned.swap_remove(i).resource).await;
-        }
-        self.check_quota(owner, &owned, request)?;
-
-        let vmid = self.pve.next_id().await?;
-        let id = meta::new_id();
+        // The cluster lock covers the request check, the quota check and the
+        // VMID choice, on every node, so two requests cannot both see room
+        // for one box. The cluster filesystem may drop a lock after 120
+        // seconds, so the work under it is cut off well before that, as
+        // Proxmox's own cfs_lock does. The reservation written under it
+        // stands for the box until the container exists.
+        let lock = CreateLock::acquire().await?;
         let now = unix_now();
+        let slot = tokio::time::timeout(CreateLock::HOLD, self.reserve_slot(owner, request, now)).await;
+        drop(lock);
+        let vmid = match slot {
+            Err(_) => {
+                return Err(err(
+                    ErrorKind::Failed,
+                    format!("the quota check took over {} seconds; retry", CreateLock::HOLD.as_secs()),
+                ));
+            }
+            Ok(Err(e)) => return Err(e),
+            // A retry of a request that already made a box continues with that box.
+            Ok(Ok(Slot::Existing(resource))) => return self.finish_existing(resource).await,
+            Ok(Ok(Slot::Reserved(vmid))) => vmid,
+        };
+        let id = meta::new_id();
         let box_meta = BoxMeta {
             v: meta::VERSION,
             id: id.clone(),
@@ -303,6 +334,7 @@ impl Worker {
             keep: request.keep,
             ttl_secs: plan.ttl_secs,
         };
+
         let hostname = plan.hostname.unwrap_or_else(|| format!("box-{id}"));
         let settings = &self.settings;
         let form = [
@@ -323,9 +355,23 @@ impl Worker {
             ("entrypoint", "sleep infinity".into()),
         ];
         eprintln!("[create] box {id} as VMID {vmid} for {owner}");
-        let upid: String = self.pve.post(&format!("/nodes/{}/lxc", segment(&self.node)), &form).await?;
-        let created = self.pve.wait_task(&self.node, &upid, Duration::from_secs(600)).await;
-        drop(owner_lock);
+        let created = async {
+            let upid: String = self.pve.post(&format!("/nodes/{}/lxc", segment(&self.node)), &form).await?;
+            self.pve.wait_task(&self.node, &upid, Duration::from_secs(600)).await
+        }
+        .await;
+        // The reservation stays after a successful create: the resource list
+        // other quota checks read is a cache, and it can miss the new box for
+        // a few seconds. Checks count a reservation once its box is listed,
+        // as that box; deleting the box removes it, or it expires. It goes
+        // at once only when the task failed and Proxmox removed what it made.
+        // An unanswered request or a task still running may yet make the
+        // container, so that reservation stays too.
+        if let Err(PveError::Task { .. }) = &created
+            && matches!(self.pve.id_is_free(vmid).await, Ok(true))
+        {
+            cluster::release(vmid);
+        }
         created?;
         if let Err(e) = self.finish_setup(&self.node, vmid, false, false).await {
             eprintln!("[create] box {id} did not start; removing VMID {vmid}: {}", e.message);
@@ -337,18 +383,70 @@ impl Worker {
         self.box_info(vmid).await
     }
 
+    /// The work under the cluster create lock: an earlier box for the same
+    /// request, or a quota check and a reserved VMID for a new one.
+    async fn reserve_slot(&self, owner: &str, request: &CreateRequest, now: i64) -> Result<Slot, WorkerError> {
+        let reserved = cluster::reservations(now)?;
+        let mut owned = self.owned_by(owner).await?;
+        if let Some(i) = owned.iter().position(|o| o.meta.request_id == request.request_id) {
+            return Ok(Slot::Existing(owned.swap_remove(i).resource));
+        }
+        if reserved.iter().any(|r| r.owner == owner && r.request_id == request.request_id) {
+            return Err(err(
+                ErrorKind::Conflict,
+                format!("request {} is still creating its box; retry in a moment", request.request_id),
+            ));
+        }
+        // Reservations whose container is listed count once, as the box.
+        let pending: Vec<&Reservation> = reserved
+            .iter()
+            .filter(|r| r.owner == owner && !owned.iter().any(|o| o.resource.vmid == Some(r.vmid)))
+            .collect();
+        self.check_quota(owner, &owned, &pending, request)?;
+        let vmid = self.free_vmid(&reserved).await?;
+        cluster::reserve(&Reservation {
+            vmid,
+            owner: owner.to_owned(),
+            request_id: request.request_id.clone(),
+            mem_gb: request.mem_gb,
+            node: self.node.clone(),
+            until: now + cluster::RESERVATION_SECS,
+        })?;
+        Ok(Slot::Reserved(vmid))
+    }
+
+    /// The lowest free VMID that no other create has reserved. Proxmox's
+    /// next ID knows nothing of reservations, so step past them.
+    async fn free_vmid(&self, reserved: &[Reservation]) -> Result<u32, WorkerError> {
+        let mut candidate = self.pve.next_id().await?;
+        for _ in 0..1000 {
+            if !reserved.iter().any(|r| r.vmid == candidate) && self.pve.id_is_free(candidate).await? {
+                return Ok(candidate);
+            }
+            candidate += 1;
+        }
+        Err(err(ErrorKind::Failed, "no free VMID among the next 1000"))
+    }
+
     /// Refuses a create that would take `owner` past the box count or total
-    /// memory limit.
-    fn check_quota(&self, owner: &str, owned: &[Owned], request: &CreateRequest) -> Result<(), WorkerError> {
+    /// memory limit. `pending` are the owner's boxes still being created.
+    fn check_quota(
+        &self,
+        owner: &str,
+        owned: &[Owned],
+        pending: &[&Reservation],
+        request: &CreateRequest,
+    ) -> Result<(), WorkerError> {
         let s = &self.settings;
-        let count = u32::try_from(owned.len()).unwrap_or(u32::MAX);
+        let count = u32::try_from(owned.len() + pending.len()).unwrap_or(u32::MAX);
         if count >= s.max_boxes_per_token {
             return Err(err(
                 ErrorKind::Quota,
                 format!("{owner} has {count} boxes; the limit is {}. Delete one first", s.max_boxes_per_token),
             ));
         }
-        let used_gb = owned.iter().map(|o| o.memory_mb).sum::<u64>().div_ceil(1024);
+        let pending_mb: u64 = pending.iter().map(|r| u64::from(r.mem_gb) * 1024).sum();
+        let used_gb = (owned.iter().map(|o| o.memory_mb).sum::<u64>() + pending_mb).div_ceil(1024);
         let limit = u64::from(s.max_mem_gb_per_token);
         if used_gb + u64::from(request.mem_gb) > limit {
             return Err(err(
@@ -514,8 +612,9 @@ impl Worker {
         Ok(())
     }
 
-    /// Stops (if running) and removes a container with its disks. Callers
-    /// check first that the container is a box.
+    /// Stops (if running) and removes a container with its disks, and the
+    /// create reservation that may still stand for it. Callers check first
+    /// that the container is a box.
     async fn destroy(&self, node: &str, vmid: u32) -> Result<(), WorkerError> {
         let base = format!("/nodes/{}/lxc/{vmid}", segment(node));
         if self.pve.lxc_status(node, vmid).await? == "running" {
@@ -525,6 +624,7 @@ impl Worker {
         let query = [("purge", "1".to_owned()), ("destroy-unreferenced-disks", "1".to_owned())];
         let upid: String = self.pve.delete(&base, &query).await?;
         self.pve.wait_task(node, &upid, Duration::from_secs(300)).await?;
+        cluster::release(vmid);
         Ok(())
     }
 
