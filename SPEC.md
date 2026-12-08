@@ -1,9 +1,9 @@
 # Spec: proxbox
 
-Status: phases 1 to 3 are released as 0.2.0 (install, `init`, `login`,
+Status: phases 1 to 4 are released as 0.3.0 (install, `init`, `login`,
 `create`, `list`, `delete`, `exec`, `push`, `pull`, leases, reaper, `sweep`,
-quotas, firewall groups). Phase 4 (forwarding between nodes, placement,
-quotas across a cluster) is implemented. Phases 5 and 6 are not started.
+quotas, firewall groups, forwarding between nodes, placement, quotas across a
+cluster). Phases 5 and 6 are not started.
 
 ## Objective
 

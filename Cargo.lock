@@ -904,7 +904,7 @@ dependencies = [
 
 [[package]]
 name = "proxbox"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -930,7 +930,7 @@ dependencies = [
 
 [[package]]
 name = "proxbox-api"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "getrandom 0.3.4",
  "reqwest",
