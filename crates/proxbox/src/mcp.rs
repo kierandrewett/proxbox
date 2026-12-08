@@ -232,9 +232,10 @@ impl Tools {
         reply(&api.list().await.map_err(text)?)
     }
 
-    /// Runs a command in a box and returns its exit code and output. A non-zero exit code is a
-    /// result, not an error.
-    #[tool]
+    // Doc comments keep their line breaks in the description an agent sees;
+    // a string with `\` continuations does not.
+    #[tool(description = "Runs a command in a box and returns its exit code and output. \
+        A non-zero exit code is a result, not an error.")]
     async fn exec(&self, context: RequestContext<RoleServer>, Parameters(p): Parameters<ExecParams>) -> Reply {
         let api = self.api(&context)?;
         let request = ExecRequest { argv: p.argv, user: p.user, timeout_secs: p.timeout_secs };
@@ -266,9 +267,8 @@ impl Tools {
         })
     }
 
-    /// Writes a file into a box, at most 16 MiB. The file appears only after its size and
-    /// SHA-256 match. Replaces an existing file.
-    #[tool]
+    #[tool(description = "Writes a file into a box, at most 16 MiB. The file appears only after its \
+        size and SHA-256 match. Replaces an existing file.")]
     async fn push_file(&self, context: RequestContext<RoleServer>, Parameters(p): Parameters<PushParams>) -> Reply {
         let api = self.api(&context)?;
         let bytes = match (p.content, p.content_base64) {
