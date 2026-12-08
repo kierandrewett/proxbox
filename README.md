@@ -15,9 +15,9 @@ itself provides users, API tokens, permissions, certificates, networking,
 image pulls and box state, so there is no separate server, database or agent
 inside the boxes.
 
-Status: early. Box create, list, delete, exec, push and pull work, with idle
-reaping, `sweep`, quotas and firewall isolation. Multi-node forwarding and MCP
-come next; see [SPEC.md](SPEC.md).
+Status: early. Box create, list, delete, exec, push and pull work on one node
+or across a cluster, with idle reaping, `sweep`, quotas and firewall
+isolation. MCP and `shell` come next; see [SPEC.md](SPEC.md).
 
 ---
 
@@ -109,6 +109,12 @@ first at a terminal; `--yes` skips the question.
 
 Boxes reach the internet but not the Proxmox nodes, other boxes, or private,
 VPN and link-local addresses, and nothing can connect into a box.
+
+In a cluster, log in to any one node. `create` puts the box on
+`--node NAME`, or else on the online node with the most free memory. Every
+command reaches a box through the node you logged in to: that node forwards
+the request to the box's node, and each end checks the other's Proxmox node
+certificate. Quotas count a token's boxes on every node.
 
 `exec` runs the command directly, not through a shell, as root unless
 `--user NAME|UID` says otherwise, in `/`, with the image's environment plus

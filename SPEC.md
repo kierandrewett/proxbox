@@ -2,7 +2,8 @@
 
 Status: phases 1 to 3 are released as 0.2.0 (install, `init`, `login`,
 `create`, `list`, `delete`, `exec`, `push`, `pull`, leases, reaper, `sweep`,
-quotas, firewall groups). Phases 4 to 6 are not started.
+quotas, firewall groups). Phase 4 (forwarding between nodes, placement,
+quotas across a cluster) is implemented. Phases 5 and 6 are not started.
 
 ## Objective
 
@@ -95,7 +96,10 @@ service token to the front.
 
 - **TLS:** the service uses the node's Proxmox certificate (the custom or ACME
   certificate if set, else the one the cluster CA signed). Clients trust a node
-  the same way they trust its web UI.
+  the same way they trust its web UI. The worker checks the certificate files
+  once a minute; when one changes (an ACME renewal, `pvecm updatecerts`) the
+  service exits and systemd starts it again with the new one, because other
+  nodes pin the certificates `/etc/pve` lists. Running streams end then.
 - **Clients:** authenticate with a Proxmox API token. The service checks the
   token and reads its privileges by calling the local Proxmox API with it.
 - **Users get no container config rights.** The `ProxboxUser` role holds only
@@ -112,8 +116,17 @@ service token to the front.
   privileges on `/pool/proxbox`. `exec`, `push`, `pull`, `shell` and `delete`
   need `VM.Console` on the container and the caller's token must be the owner
   recorded in the box description.
-- **Between nodes:** mTLS with each node's certificate, checked against the
-  cluster CA in `/etc/pve`. Peers come from the cluster member list.
+- **Between nodes:** mutual TLS. The calling front presents its node's
+  certificate that the cluster CA signed and trusts only the certificates
+  `/etc/pve/nodes/<peer>/` lists for the peer. The peer accepts the
+  `proxbox-forwarded-by` header only on a connection whose client
+  certificate is one of the nodes' certificates in `/etc/pve`; the header
+  without one is refused with 403. Node certificates are issued for server
+  use only (checked on Proxmox VE 9.3), so a standard client certificate
+  check against the CA would refuse them; the fingerprint list is the check.
+  The caller's token travels with the request and the peer checks it as for
+  any request. A forwarded request is never forwarded again. Peers and their
+  addresses come from the cluster member list.
 - **Setup:** `proxbox init` creates the pool, the role, the service user and
   token, and the network once per cluster. Granting a user `ProxboxUser` on
   `/pool/proxbox` is all the access setup there is.
@@ -134,8 +147,9 @@ continues from its current state.
 
 ### Box creation
 
-1. Front picks a node: `--node`, else the node with the most free memory from
-   the cluster resource list.
+1. The front picks a node: `--node`, else the online node with the most free
+   memory from the cluster resource list, the local node winning a tie. A
+   create for another node goes to that node.
 2. Ensures the image is cached on that node with Proxmox `oci-registry-pull`.
 3. The worker creates the container with the service token, in the `proxbox`
    pool on the proxbox network, with caps and description, untagged and
@@ -209,7 +223,7 @@ stateDiagram-v2
   lease expired, unless marked keep or busy. It touches only containers in the
   `proxbox` pool with the `proxbox` tag and valid metadata.
 - **Sweep** deletes every box owned by the caller's token and nothing else.
-  Until phase 4, boxes on other nodes are reported, not deleted.
+  Boxes on other nodes are deleted through their nodes.
 
 ### Networking and isolation
 
@@ -234,16 +248,25 @@ stateDiagram-v2
   ACCEPT when none is set, so traffic to the nodes is filtered as before. The
   worker refuses to create a box while it is off.
 - Each token sees only its own boxes. Quotas per token: box count (default
-  10) and total memory (default 64 GB), in the cluster settings. The worker
-  checks them under a per-token lock, so two creates on one node cannot both
-  pass. Until phase 4 the lock is per node.
+  10) and total memory (default 64 GB), in the cluster settings, counted over
+  the whole cluster. A create takes the cluster lock `proxbox-create` in
+  `/etc/pve/priv/lock`, as Proxmox's own `cfs_lock` does: `mkdir` there is
+  atomic across nodes, and the cluster filesystem drops a lock 120 seconds
+  after it first saw it once a waiter asks (checked on a two-node Proxmox VE
+  9.3 cluster). Under the lock, held for seconds, the worker counts the
+  token's boxes and reservations, picks a VMID no reservation holds, and
+  writes a reservation to `/etc/pve/priv/proxbox/reservations/<vmid>.json`.
+  The reservation counts until its box is deleted or it expires after 15
+  minutes; once the box shows in the resource list it counts as that box
+  only. It goes at once only when the create task failed and Proxmox
+  removed the container.
 
 ### Protocols
 
 - Client to node: HTTPS JSON; `exec`, `shell`, `push` and `pull` stream over
   WebSocket. MCP over HTTP at `/mcp` on every node.
 - `proxbox mcp` runs the same tools over stdio for local MCP clients.
-- Node to node: the same API over mTLS.
+- Node to node: the same API over mutual TLS.
 - One version field; additive changes only within a major version.
 
 ## Packaging and install
@@ -289,6 +312,7 @@ just check      # cargo fmt --check, cargo clippy --all-targets -D warnings
 just test       # cargo test --workspace
 just deb        # build the Debian package into target/debian/
 just e2e        # live run against a Proxmox node; writes an artifact under e2e-results/
+just e2e-cluster  # live run against a two-node cluster, every request through node A
 ```
 
 ## Project structure
@@ -313,7 +337,11 @@ file over about 800 lines.
 
 - End-to-end first: `just e2e` installs the package on a test node, then runs
   create, exec, push, pull, list, delete, sweep and the reaper, and saves the
-  command, environment and result under `e2e-results/`.
+  command, environment and result under `e2e-results/`. `just e2e-cluster`
+  does the same on two nodes with every request sent to node A: forwarding,
+  placement, quotas across nodes, the forwarding check and a node
+  certificate change. `e2e/test-node.sh` builds either setup from nested
+  Proxmox VE nodes.
 - Isolated tests only where a failure list was written first: worker request
   validation, description parsing, lease expiry.
 
@@ -351,15 +379,13 @@ Checked on a standalone Proxmox VE 9.3.1 node:
   even on a node that is not in a cluster.
 - SDN simple zones with dnsmasq DHCP and Proxmox IPAM are available.
 
-From Proxmox documentation, not yet tested on a cluster (phase 4 verifies):
+Checked on a two-node Proxmox VE 9.3 cluster (`e2e/cluster.sh`):
 
 - `/etc/pve` and every container config replicate to all cluster nodes.
-- Each node certificate is signed by the shared cluster CA.
-- The cluster member list gives each node's name and address.
-
-Single-node mode depends only on the checked items. If a clustered
-assumption fails, proxbox stays node-scoped: the CLI holds one context per
-node, and forwarding between nodes is dropped.
+- Each node certificate is signed by the shared cluster CA, for server use
+  only.
+- `/etc/pve/.members` gives each node's name, cluster address and online
+  state.
 
 ## Decisions
 
