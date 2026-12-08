@@ -4,6 +4,7 @@ mod cli;
 mod digest;
 mod firewall;
 mod init;
+mod mcp;
 mod paths;
 mod remote;
 mod serve;
@@ -72,6 +73,8 @@ enum Command {
     },
     /// Set up proxbox on this Proxmox cluster (run once, as root, on any node).
     Init(init::InitArgs),
+    /// Serve the box tools to an MCP client over stdio, with the current context.
+    Mcp,
     /// Run the node service (started by proxbox.service).
     Serve,
     #[command(name = "__front", hide = true)]
@@ -102,6 +105,7 @@ async fn main() -> ExitCode {
         Command::Push { id, local, remote: path } => remote::push(context, &id, &local, &path).await,
         Command::Pull { id, remote: path, local } => remote::pull(context, &id, &path, &local).await,
         Command::Init(init) => init::run(&init),
+        Command::Mcp => mcp::stdio(context).await,
         Command::Serve => serve::run().await,
         Command::Front => serve::front::run().await,
     };

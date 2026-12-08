@@ -1,0 +1,373 @@
+//! MCP tools: the box operations of the CLI, for AI agents.
+//!
+//! The tools are clients of a proxbox node, like the CLI. `proxbox mcp`
+//! serves them over stdio with a saved context. The node service serves them
+//! at `/mcp`, where each call uses the caller's own token against the node's
+//! own API, so authentication, permissions and forwarding to other nodes are
+//! the same as for the CLI.
+
+use std::sync::Arc;
+
+use base64::Engine;
+use proxbox_api::types::{CreateRequest, ExecRequest, PushRequest, STDOUT};
+use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{CallToolResult, ContentBlock};
+use rmcp::service::RequestContext;
+use rmcp::{RoleServer, ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::cli::{Api, Saved, resolve_context};
+use crate::{digest, remote};
+
+/// Output kept per stream of one `exec`. Beyond it the rest is counted, not
+/// kept, so a noisy command cannot fill the agent's context or memory.
+const MAX_OUTPUT: usize = 1 << 20;
+/// Largest file `push_file` and `pull_file` move. Bigger files belong to the
+/// CLI, which streams them.
+const MAX_FILE: u64 = 16 << 20;
+
+/// Where the tools send their requests.
+#[derive(Clone)]
+enum Backend {
+    /// A saved CLI context: `proxbox mcp`.
+    Context(Arc<Api>),
+    /// The node itself, with the token of each HTTP request: `/mcp`.
+    Local { base: String, fingerprint: String },
+}
+
+#[derive(Clone)]
+pub struct Tools {
+    backend: Backend,
+    tool_router: ToolRouter<Self>,
+}
+
+/// Serves the tools over stdio with the selected context.
+pub async fn stdio(context: Option<&str>) -> anyhow::Result<()> {
+    let api = Api::new(&resolve_context(context)?)?;
+    let tools = Tools { backend: Backend::Context(Arc::new(api)), tool_router: Tools::tool_router() };
+    let running = tools.serve(rmcp::transport::stdio()).await?;
+    running.waiting().await?;
+    Ok(())
+}
+
+impl Tools {
+    /// Tools for `/mcp` on a node whose API is at `base` with the
+    /// certificate `fingerprint`.
+    pub fn local(base: String, fingerprint: String) -> Self {
+        Self { backend: Backend::Local { base, fingerprint }, tool_router: Self::tool_router() }
+    }
+
+    /// The client for one call: the saved context, or the node with the
+    /// token from the call's HTTP request.
+    fn api(&self, context: &RequestContext<RoleServer>) -> Result<Arc<Api>, String> {
+        match &self.backend {
+            Backend::Context(api) => Ok(api.clone()),
+            Backend::Local { base, fingerprint } => {
+                let token = context
+                    .extensions
+                    .get::<axum::http::request::Parts>()
+                    .and_then(|parts| parts.headers.get(axum::http::header::AUTHORIZATION))
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.strip_prefix("PVEAPIToken="))
+                    .ok_or("send a Proxmox API token: Authorization: PVEAPIToken=USER@REALM!NAME=SECRET")?;
+                let saved =
+                    Saved { url: base.clone(), token: token.to_owned(), fingerprint: Some(fingerprint.clone()) };
+                Api::new(&saved).map(Arc::new).map_err(text)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CreateParams {
+    /// Box name: lower-case letters, digits and '-'. Default: box-<id>.
+    name: Option<String>,
+    /// CPU cores. Default 2.
+    cpu: Option<u32>,
+    /// Memory in GB. Default 4.
+    mem_gb: Option<u32>,
+    /// Root disk in GB. Default 12.
+    disk_gb: Option<u32>,
+    /// OCI image with a tag, for example docker.io/library/debian:trixie. Default: the node's default image.
+    image: Option<String>,
+    /// Proxmox node to create the box on. Default: the online node with the most free memory.
+    node: Option<String>,
+    /// Idle time before the box is deleted, for example 30m, 6h or 2d. Default 6h.
+    ttl: Option<String>,
+    /// Never delete the box for being idle.
+    #[serde(default)]
+    keep: bool,
+    /// Any unique string. A retry with the same request_id returns the same box instead of making another.
+    request_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct BoxParams {
+    /// Box ID or name.
+    #[serde(rename = "box")]
+    target: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ExecParams {
+    /// Box ID or name.
+    #[serde(rename = "box")]
+    target: String,
+    /// The command and its arguments, run directly, not through a shell. For shell syntax use ["sh", "-c", "..."].
+    argv: Vec<String>,
+    /// Text given to the command on standard input. Default: none.
+    stdin: Option<String>,
+    /// User name or uid in the box. Default: root.
+    user: Option<String>,
+    /// Stop the command after this many seconds; the exit code is then 124. Default: no limit.
+    timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExecResult {
+    /// The command's exit code; 124 when timeout_secs stopped it.
+    exit_code: i32,
+    timed_out: bool,
+    /// Standard output as UTF-8 (invalid bytes replaced), at most 1 MiB.
+    stdout: String,
+    /// Standard error as UTF-8 (invalid bytes replaced), at most 1 MiB.
+    stderr: String,
+    /// Bytes of standard output left out past the 1 MiB limit.
+    stdout_omitted: u64,
+    /// Bytes of standard error left out past the 1 MiB limit.
+    stderr_omitted: u64,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PushParams {
+    /// Box ID or name.
+    #[serde(rename = "box")]
+    target: String,
+    /// Absolute path of the file in the box. Missing parent directories are not created.
+    path: String,
+    /// File content as text. Give this or content_base64.
+    content: Option<String>,
+    /// File content as base64. Give this or content.
+    content_base64: Option<String>,
+    /// Permission bits in octal, for example "755". Default "644".
+    mode: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PushResult {
+    /// Where the box wrote the file.
+    path: String,
+    size: u64,
+    sha256: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PullParams {
+    /// Box ID or name.
+    #[serde(rename = "box")]
+    target: String,
+    /// Absolute path of a regular file in the box, at most 16 MiB.
+    path: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PullResult {
+    size: u64,
+    sha256: String,
+    /// Permission bits in octal.
+    mode: String,
+    /// The content when it is valid UTF-8.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
+    /// The content as base64 when it is not valid UTF-8.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content_base64: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SweepParams {
+    /// Must be true: sweep deletes every box of this API token.
+    confirm: bool,
+}
+
+/// A tool's answer: one JSON text block, or an error the agent sees as the
+/// tool failing.
+type Reply = Result<CallToolResult, String>;
+
+fn reply(value: &impl Serialize) -> Reply {
+    let block = ContentBlock::json(value).map_err(|e| e.message.to_string())?;
+    Ok(CallToolResult::success(vec![block]))
+}
+
+#[tool_router]
+impl Tools {
+    /// Creates a box and waits until it runs. Returns its ID, name, node and lease.
+    #[tool]
+    async fn create_box(&self, context: RequestContext<RoleServer>, Parameters(p): Parameters<CreateParams>) -> Reply {
+        let api = self.api(&context)?;
+        let ttl_secs = p.ttl.as_deref().map(crate::cli::parse_duration).transpose()?;
+        if p.keep && ttl_secs.is_some() {
+            return Err("give ttl or keep, not both".into());
+        }
+        let request = CreateRequest {
+            request_id: p.request_id.unwrap_or_else(|| digest::random_hex(16)),
+            name: p.name,
+            cpu: p.cpu.unwrap_or(2),
+            mem_gb: p.mem_gb.unwrap_or(4),
+            disk_gb: p.disk_gb.unwrap_or(12),
+            image: p.image,
+            node: p.node,
+            ttl_secs,
+            keep: p.keep,
+        };
+        reply(&api.create(&request).await.map_err(text)?)
+    }
+
+    /// Lists the boxes of this API token on every node.
+    #[tool]
+    async fn list_boxes(&self, context: RequestContext<RoleServer>) -> Reply {
+        let api = self.api(&context)?;
+        reply(&api.list().await.map_err(text)?)
+    }
+
+    /// Runs a command in a box and returns its exit code and output. A non-zero exit code is a
+    /// result, not an error.
+    #[tool]
+    async fn exec(&self, context: RequestContext<RoleServer>, Parameters(p): Parameters<ExecParams>) -> Reply {
+        let api = self.api(&context)?;
+        let request = ExecRequest { argv: p.argv, user: p.user, timeout_secs: p.timeout_secs };
+        let (stdin_tx, stdin_rx) = tokio::sync::mpsc::channel(1);
+        if let Some(stdin) = p.stdin {
+            // Room for one chunk: this never waits.
+            let _ = stdin_tx.try_send(stdin.into_bytes());
+        }
+        drop(stdin_tx);
+        let mut out = Captured::default();
+        let mut err = Captured::default();
+        let exit = remote::run_exec(&api, &p.target, &request, stdin_rx, |tag, data| {
+            if tag == STDOUT {
+                out.push(data)
+            } else {
+                err.push(data)
+            }
+            Ok(())
+        })
+        .await
+        .map_err(text)?;
+        reply(&ExecResult {
+            exit_code: exit.code,
+            timed_out: exit.timed_out,
+            stdout: String::from_utf8_lossy(&out.kept).into_owned(),
+            stderr: String::from_utf8_lossy(&err.kept).into_owned(),
+            stdout_omitted: out.omitted,
+            stderr_omitted: err.omitted,
+        })
+    }
+
+    /// Writes a file into a box, at most 16 MiB. The file appears only after its size and
+    /// SHA-256 match. Replaces an existing file.
+    #[tool]
+    async fn push_file(&self, context: RequestContext<RoleServer>, Parameters(p): Parameters<PushParams>) -> Reply {
+        let api = self.api(&context)?;
+        let bytes = match (p.content, p.content_base64) {
+            (Some(content), None) => content.into_bytes(),
+            (None, Some(encoded)) => base64::engine::general_purpose::STANDARD
+                .decode(encoded.trim())
+                .map_err(|e| format!("content_base64 is not valid base64: {e}"))?,
+            _ => return Err("give content or content_base64, not both or neither".into()),
+        };
+        if bytes.len() as u64 > MAX_FILE {
+            return Err(format!("the file is larger than {MAX_FILE} bytes; use `proxbox push`"));
+        }
+        let name = p
+            .path
+            .rsplit('/')
+            .next()
+            .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+            .ok_or_else(|| format!("{} names no file", p.path))?
+            .to_owned();
+        let mode = match p.mode.as_deref() {
+            None => 0o644,
+            Some(mode) => u32::from_str_radix(mode, 8)
+                .ok()
+                .filter(|m| *m <= 0o777)
+                .ok_or_else(|| format!("mode {mode:?} is not octal permission bits such as 644"))?,
+        };
+        let size = bytes.len() as u64;
+        let sha256 = digest::hex(&Sha256::digest(&bytes));
+        let request = PushRequest { path: p.path, name, mode, size, sha256: sha256.clone() };
+        let path = remote::send_file(&api, &p.target, &request, bytes.as_slice()).await.map_err(text)?;
+        reply(&PushResult { path, size, sha256 })
+    }
+
+    /// Reads a regular file from a box, at most 16 MiB, checked against its SHA-256.
+    #[tool]
+    async fn pull_file(&self, context: RequestContext<RoleServer>, Parameters(p): Parameters<PullParams>) -> Reply {
+        let api = self.api(&context)?;
+        let mut bytes = Vec::new();
+        let received =
+            remote::receive_file(&api, &p.target, &p.path, &mut bytes, Some(MAX_FILE)).await.map_err(text)?;
+        let (content, content_base64) = match String::from_utf8(bytes) {
+            Ok(text) => (Some(text), None),
+            Err(e) => (None, Some(base64::engine::general_purpose::STANDARD.encode(e.into_bytes()))),
+        };
+        reply(&PullResult {
+            size: received.size,
+            sha256: received.sha256,
+            mode: format!("{:o}", received.mode & 0o777),
+            content,
+            content_base64,
+        })
+    }
+
+    /// Deletes a box and its disk.
+    #[tool]
+    async fn delete_box(&self, context: RequestContext<RoleServer>, Parameters(p): Parameters<BoxParams>) -> Reply {
+        let api = self.api(&context)?;
+        api.delete(&p.target).await.map_err(text)?;
+        reply(&serde_json::json!({ "deleted": p.target }))
+    }
+
+    /// Deletes every box of this API token on every node, and nothing else.
+    #[tool]
+    async fn sweep_boxes(&self, context: RequestContext<RoleServer>, Parameters(p): Parameters<SweepParams>) -> Reply {
+        if !p.confirm {
+            return Err("sweep deletes every box of this token; call it with confirm: true".into());
+        }
+        let api = self.api(&context)?;
+        reply(&api.sweep().await.map_err(text)?)
+    }
+}
+
+// The macro takes only literal strings.
+#[tool_handler(
+    router = self.tool_router,
+    name = "proxbox",
+    instructions = "Disposable Linux boxes (unprivileged LXC containers) on Proxmox VE. Create a box, run \
+commands in it with exec, move files with push_file and pull_file, and delete it when done. A box is \
+deleted after it has been idle for its lease (6 hours by default); every call on it renews the lease. \
+Boxes reach the internet but not the Proxmox nodes or private networks."
+)]
+impl ServerHandler for Tools {}
+
+/// Output of one stream: the first `MAX_OUTPUT` bytes, and a count of the
+/// rest.
+#[derive(Default)]
+struct Captured {
+    kept: Vec<u8>,
+    omitted: u64,
+}
+
+impl Captured {
+    fn push(&mut self, data: &[u8]) {
+        let room = MAX_OUTPUT.saturating_sub(self.kept.len()).min(data.len());
+        self.kept.extend_from_slice(&data[..room]);
+        self.omitted += (data.len() - room) as u64;
+    }
+}
+
+fn text(e: anyhow::Error) -> String {
+    format!("{e:#}")
+}

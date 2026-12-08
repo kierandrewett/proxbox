@@ -13,13 +13,20 @@ repository = "https://github.com/kierandrewett/proxbox"
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
 axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
+base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.3"
 libc = "0.2"
-nix = { version = "0.30", features = ["fs", "socket", "uio", "user"] }
+nix = { version = "0.30", features = ["fs", "net", "socket", "uio", "user"] }
 proxbox-api = { path = "crates/proxbox-api", version = "0.3.0" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-manual-roots-no-provider"] }
+rmcp = { version = "3.12", default-features = false, features = [
+    "server",
+    "macros",
+    "transport-io",
+    "transport-streamable-http-server",
+] }
 rpassword = "7"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }

@@ -29,6 +29,12 @@ pub struct Settings {
     pub max_boxes_per_token: u32,
     /// Most memory, in GB, all of one API token's boxes may have together.
     pub max_mem_gb_per_token: u32,
+    /// Host names `/mcp` accepts besides each node's own names and
+    /// addresses, for example a gateway or reverse proxy in front of it.
+    /// Left out of the file when empty, so nodes of earlier versions, which
+    /// refuse unknown fields, can still read it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mcp_allowed_hosts: Vec<String>,
 }
 
 impl Default for Settings {
@@ -46,6 +52,7 @@ impl Default for Settings {
             max_disk_gb: 200,
             max_boxes_per_token: 10,
             max_mem_gb_per_token: 64,
+            mcp_allowed_hosts: Vec::new(),
         }
     }
 }

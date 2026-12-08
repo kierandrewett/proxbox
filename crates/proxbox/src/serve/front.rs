@@ -66,7 +66,13 @@ pub async fn run() -> anyhow::Result<()> {
     let peers = Peers::new(worker.clone(), init.node.clone(), addr.port(), &init.peer_cert_pem, &init.peer_key_pem)
         .context("cannot load the node's cluster certificate")?;
 
+    // Each MCP call goes back to this node's own API with the caller's token,
+    // so the tools see exactly what the REST API allows that token.
+    let mcp_service = super::mcp_http::service(addr, &init.node, &init.pve_fingerprint, &init.settings);
     let state = AppState { worker, pve, node: init.node, peers: Arc::new(peers) };
+    let mcp = Router::new()
+        .route_service("/mcp", mcp_service)
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), require_token));
     let app = Router::new()
         .route("/api/v1/version", get(version))
         .route("/api/v1/whoami", get(whoami))
@@ -76,6 +82,7 @@ pub async fn run() -> anyhow::Result<()> {
         .route("/api/v1/boxes/{key}/exec", get(exec))
         .route("/api/v1/boxes/{key}/push", get(push))
         .route("/api/v1/boxes/{key}/pull", get(pull))
+        .merge(mcp)
         .with_state(state);
 
     eprintln!("[front] listening on {addr}");
@@ -85,6 +92,24 @@ pub async fn run() -> anyhow::Result<()> {
         .await
         .context("the HTTPS listener failed")?;
     Ok(())
+}
+
+/// Refuses `/mcp` requests without a valid token with the `ProxboxUser`
+/// privileges, before the MCP layer sees them, so clients get a plain 401
+/// or 403.
+async fn require_token(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    // A copy: the request body is not Sync, so a borrow of the request
+    // cannot be held across the check.
+    let headers = request.headers().clone();
+    let checked = async { authenticate(&state, &headers).await?.require_user_role() }.await;
+    match checked {
+        Ok(()) => next.run(request).await,
+        Err(e) => e.into_response(),
+    }
 }
 
 /// An error with the HTTP status the client sees.

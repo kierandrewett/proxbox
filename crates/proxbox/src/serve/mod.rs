@@ -14,6 +14,7 @@ mod forward;
 pub mod front;
 pub mod ipc;
 mod lease;
+mod mcp_http;
 mod stream;
 pub mod worker;
 
