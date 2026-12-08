@@ -118,6 +118,96 @@ EOF
     [ "$STATUS" = 403 ] && check "user token cannot edit box config (HTTP $STATUS)" ok \
         || check "user token cannot edit box config (HTTP $STATUS)" fail
 
+    log "exec: exit code, stdout and stderr"
+    rc=0
+    "$CLI" exec "$ID" -- sh -c 'echo to-stdout; echo to-stderr >&2; exit 7' \
+        > "$WORK/out.txt" 2> "$WORK/err.txt" < /dev/null || rc=$?
+    cat "$WORK/out.txt" "$WORK/err.txt" >> "$LOG"
+    if [ "$rc" = 7 ] && grep -qx to-stdout "$WORK/out.txt" && grep -qx to-stderr "$WORK/err.txt"; then
+        check "exec returns exit code 7 and both streams" ok
+    else
+        check "exec returns exit code 7 and both streams (got $rc)" fail
+    fi
+
+    log "exec: standard input"
+    GOT="$(printf 'line one\nline two\n' | "$CLI" exec "$ID" -- sh -c 'cat; echo done' 2>>"$LOG")" || true
+    [ "$GOT" = "$(printf 'line one\nline two\ndone')" ] && check "exec passes standard input" ok \
+        || check "exec passes standard input (got $GOT)" fail
+
+    log "exec: --user"
+    GOT="$("$CLI" exec "$ID" --user nobody -- id -u < /dev/null 2>>"$LOG")" || true
+    [ "$GOT" = 65534 ] && check "exec --user nobody runs as uid 65534" ok || check "exec --user nobody (got $GOT)" fail
+
+    log "exec: --timeout"
+    START=$(date +%s)
+    rc=0
+    "$CLI" exec "$ID" --timeout 2 -- sleep 60 < /dev/null 2>>"$LOG" || rc=$?
+    TOOK=$(( $(date +%s) - START ))
+    if [ "$rc" = 124 ] && [ "$TOOK" -lt 15 ]; then
+        check "exec --timeout stops the command (exit 124 after ${TOOK}s)" ok
+    else
+        check "exec --timeout (got $rc after ${TOOK}s)" fail
+    fi
+
+    log "exec: a client that disconnects stops its command"
+    "$CLI" exec "$ID" -- sleep 301 < /dev/null 2>>"$LOG" &
+    EXEC_PID=$!
+    sleep 3
+    kill -KILL "$EXEC_PID"
+    wait "$EXEC_PID" 2>/dev/null || true
+    sleep 5
+    LEFT="$("$CLI" exec "$ID" -- sh -c 'for p in /proc/[0-9]*; do tr "\0" " " < "$p/cmdline"; echo; done 2>/dev/null | grep -c "^sleep 301" || true' \
+        < /dev/null 2>>"$LOG")" || true
+    [ "$LEFT" = 0 ] && check "exec stops the command when the client disconnects" ok \
+        || check "exec left the command running ($LEFT left)" fail
+
+    log "push and pull 100 MB"
+    head -c 104857600 /dev/urandom > "$WORK/big.bin"
+    SUM="$(sha256sum "$WORK/big.bin" | cut -d' ' -f1)"
+    START=$(date +%s)
+    if "$CLI" push "$ID" "$WORK/big.bin" /root/big.bin 2>&1 | tee -a "$LOG"; then
+        check "push 100 MB ($(( $(date +%s) - START ))s)" ok
+    else
+        check "push 100 MB" fail
+    fi
+    BOX_SUM="$("$CLI" exec "$ID" -- sha256sum /root/big.bin < /dev/null 2>>"$LOG" | cut -d' ' -f1)" || true
+    [ "$BOX_SUM" = "$SUM" ] && check "the pushed file has the same SHA-256 in the box" ok \
+        || check "the pushed file has the same SHA-256 in the box" fail
+    START=$(date +%s)
+    if "$CLI" pull "$ID" /root/big.bin "$WORK/back.bin" 2>&1 | tee -a "$LOG"; then
+        check "pull 100 MB ($(( $(date +%s) - START ))s)" ok
+    else
+        check "pull 100 MB" fail
+    fi
+    cmp -s "$WORK/big.bin" "$WORK/back.bin" && check "the pulled file matches the original" ok \
+        || check "the pulled file matches the original" fail
+    rm -f "$WORK/big.bin" "$WORK/back.bin"
+
+    log "push into a directory keeps the name and the mode"
+    printf '#!/bin/sh\necho script-ran\n' > "$WORK/tool.sh"
+    chmod 755 "$WORK/tool.sh"
+    "$CLI" push "$ID" "$WORK/tool.sh" /usr/local/bin 2>>"$LOG" || true
+    GOT="$("$CLI" exec "$ID" -- tool.sh < /dev/null 2>>"$LOG")" || true
+    [ "$GOT" = script-ran ] && check "pushed script runs from PATH" ok || check "pushed script runs from PATH" fail
+
+    log "files stay inside the box"
+    echo "echo 'proxbox e2e host file' > /root/proxbox-e2e-host-file" | node
+    "$CLI" exec "$ID" -- sh -c 'ln -s /root/proxbox-e2e-host-file /tmp/to-host; ln -s ../../../../../../.. /tmp/up' \
+        < /dev/null 2>>"$LOG" || true
+    refused() { # BOX_PATH: pull must fail and leave nothing behind
+        rm -f "$WORK/escaped"
+        if "$CLI" pull "$ID" "$1" "$WORK/escaped" >>"$LOG" 2>&1 || [ -e "$WORK/escaped" ]; then
+            check "pull $1 is refused" fail
+        else
+            check "pull $1 is refused" ok
+        fi
+    }
+    refused /tmp/to-host
+    refused /tmp/up/root/proxbox-e2e-host-file
+    refused /proc/1/root/etc/hostname
+    refused /proc/kcore
+    echo "rm -f /root/proxbox-e2e-host-file" | node
+
     "$CLI" delete "$ID" 2>&1 | tee -a "$LOG" && check delete ok || check delete fail
     "$CLI" list --json > "$WORK/list2.json"
     python3 - "$WORK/list2.json" "$ID" <<'EOF' && check "box gone after delete" ok || check "box gone after delete" fail
