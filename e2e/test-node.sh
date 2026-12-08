@@ -119,6 +119,8 @@ export DEBIAN_FRONTEND=noninteractive
 echo 'postfix postfix/main_mailer_type select No configuration' | debconf-set-selections
 apt-get install -y -q proxmox-ve postfix open-iscsi chrony skopeo dnsmasq
 systemctl disable --now dnsmasq
+# Boxes reach the internet through NAT, which needs IPv4 forwarding.
+echo net.ipv4.ip_forward=1 > /etc/sysctl.d/90-proxbox.conf
 apt-get remove -y -q 'linux-image-amd64' 'linux-image-6.*' os-prober || true
 update-grub
 # No LVM here: put box disks on the local directory storage.

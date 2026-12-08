@@ -9,11 +9,16 @@
 # Optional:
 #   E2E_IMAGE  image to create the box from (default: the server default)
 #   E2E_INIT_ARGS  extra arguments for `proxbox init`, for example
-#              "--rootfs-storage local" on a node without LVM
+#              "--rootfs-storage local" on a node without LVM, and
+#              "--enable-firewall" on a node whose datacenter firewall is off
+#
+# The node needs net.ipv4.ip_forward=1; e2e/test-node.sh sets it.
+# The run edits the quota settings in /etc/pve/priv/proxbox/config.toml and
+# sets them back to the defaults afterwards.
 #
 # With e2e/test-node.sh on the same host:
 #   E2E_ROOT="e2e/test-node.sh ssh bash -s" E2E_URL=https://127.0.0.1:8009 \
-#   E2E_INIT_ARGS="--rootfs-storage local" e2e/run.sh
+#   E2E_INIT_ARGS="--rootfs-storage local --enable-firewall" e2e/run.sh
 #
 # Writes e2e-results/<UTC time>/ with the full log and summary.txt.
 set -euo pipefail
@@ -60,14 +65,23 @@ log "install the package on the node"
 log "proxbox init"
 echo "proxbox init ${E2E_INIT_ARGS:-}" | node
 
-log "create a test token with the ProxboxUser role"
-SECRET="$(cat <<EOF | $E2E_ROOT 2>>"$LOG" | tail -1
+# make_token NAME: a token of the e2e user with the ProxboxUser role; prints
+# its secret.
+make_token() {
+    cat <<EOF | $E2E_ROOT 2>>"$LOG" | tail -1
 set -e
 pveum user list --output-format json | grep -q '"$E2E_USER"' || pveum user add $E2E_USER --comment 'proxbox e2e'
-pveum user token add $E2E_USER $TOKEN_NAME --privsep 1 --output-format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])'
-pveum acl modify /pool/proxbox --roles ProxboxUser --users $E2E_USER --tokens '$E2E_USER!$TOKEN_NAME'
+pveum user token add $E2E_USER $1 --privsep 1 --output-format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])'
+pveum acl modify /pool/proxbox --roles ProxboxUser --users $E2E_USER --tokens '$E2E_USER!$1'
 EOF
-)"
+}
+remove_token() {
+    # Remove the token's ACL first; Proxmox keeps ACL entries of deleted tokens.
+    echo "pveum acl delete /pool/proxbox --roles ProxboxUser --tokens '$E2E_USER!$1'; pveum user token remove $E2E_USER $1" | node
+}
+
+log "create a test token with the ProxboxUser role"
+SECRET="$(make_token "$TOKEN_NAME")"
 [ -n "$SECRET" ] || { log "could not create the test token"; exit 1; }
 
 FINGERPRINT="$(cat <<'EOF' | $E2E_ROOT 2>>"$LOG" | tail -1
@@ -76,6 +90,31 @@ openssl x509 -in "$f" -noout -fingerprint -sha256 | cut -d= -f2
 EOF
 )"
 log "node certificate $FINGERPRINT"
+GATEWAY="$(echo "ip -4 -br addr show proxbr0 | awk '{print \$3}' | cut -d/ -f1" | $E2E_ROOT 2>>"$LOG" | tail -1)"
+NODE_IP="$(echo "ip -4 route get 1.1.1.1 | grep -o 'src [0-9.]*' | cut -d' ' -f2" | $E2E_ROOT 2>>"$LOG" | tail -1)"
+log "box gateway $GATEWAY, node address $NODE_IP"
+
+# reach BOX HOST PORT: the exit code of a TCP connect from the box: 0
+# connected, 1 refused, 124 no answer (dropped).
+reach() {
+    local rc=0
+    "$CLI" exec "$1" -- timeout 4 bash -c "</dev/tcp/$2/$3" < /dev/null >/dev/null 2>>"$LOG" || rc=$?
+    echo "$rc"
+}
+# box_count: how many boxes `list` shows for the current context.
+box_count() {
+    "$CLI" list --json 2>>"$LOG" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))'
+}
+# gone ID: true when `list` no longer shows the box.
+gone() {
+    "$CLI" list --json 2>>"$LOG" | python3 -c 'import json,sys; sys.exit(any(b["id"] == sys.argv[1] for b in json.load(sys.stdin)))' "$1"
+}
+# new_box NAME [ARGS...]: creates a box and prints its ID.
+new_box() {
+    local name="$1"
+    shift
+    "$CLI" create --name "$name" --cpu 1 --mem 1 --disk 4 ${E2E_IMAGE:+--image "$E2E_IMAGE"} "$@" 2>>"$LOG"
+}
 
 log "wait for the node service"
 for _ in $(seq 1 30); do
@@ -208,6 +247,15 @@ EOF
     refused /proc/kcore
     echo "rm -f /root/proxbox-e2e-host-file" | node
 
+    log "network: internet yes, node no"
+    RC="$(reach "$ID" 1.1.1.1 443)"
+    [ "$RC" = 0 ] && check "box reaches the internet" ok || check "box reaches the internet (got $RC)" fail
+    for target in "$GATEWAY:8006" "$NODE_IP:8006" "$NODE_IP:8009"; do
+        RC="$(reach "$ID" "${target%:*}" "${target#*:}")"
+        [ "$RC" = 124 ] && check "box cannot reach the node at $target" ok \
+            || check "box cannot reach the node at $target (got $RC)" fail
+    done
+
     "$CLI" delete "$ID" 2>&1 | tee -a "$LOG" && check delete ok || check delete fail
     "$CLI" list --json > "$WORK/list2.json"
     python3 - "$WORK/list2.json" "$ID" <<'EOF' && check "box gone after delete" ok || check "box gone after delete" fail
@@ -216,9 +264,91 @@ assert all(b["id"] != sys.argv[2] for b in json.load(open(sys.argv[1])))
 EOF
 fi
 
-log "remove the test token"
-# Remove the token's ACL first; Proxmox keeps ACL entries of deleted tokens.
-echo "pveum acl delete /pool/proxbox --roles ProxboxUser --tokens '$E2E_USER!$TOKEN_NAME'; pveum user token remove $E2E_USER $TOKEN_NAME" | node
+log "reaper: an idle box goes, a box with an open exec stays"
+IDLE="$(new_box "idle-$TOKEN_NAME" --ttl 1m)" || IDLE=""
+BUSY="$(new_box "busy-$TOKEN_NAME" --ttl 1m)" || BUSY=""
+if [ -n "$IDLE" ] && [ -n "$BUSY" ]; then
+    START=$(date +%s)
+    RC="$(reach "$IDLE" "$GATEWAY" 8006)"
+    [ "$RC" = 124 ] && check "a new box is isolated at once" ok || check "a new box is isolated at once (got $RC)" fail
+    BUSY_VMID="$("$CLI" list --json | python3 -c 'import json,sys; print(next(b["vmid"] for b in json.load(sys.stdin) if b["id"] == sys.argv[1]))' "$BUSY")" || true
+    BUSY_IP="$(echo "lxc-info -n $BUSY_VMID -iH | grep -v : | head -1" | $E2E_ROOT 2>>"$LOG" | tail -1)"
+    RC="$(reach "$IDLE" "$BUSY_IP" 22)"
+    [ "$RC" = 124 ] && check "a box cannot reach another box ($BUSY_IP)" ok \
+        || check "a box cannot reach another box ($BUSY_IP, got $RC)" fail
+
+    "$CLI" exec "$BUSY" -- sleep 170 < /dev/null >/dev/null 2>>"$LOG" &
+    BUSY_EXEC=$!
+    for _ in $(seq 1 20); do
+        gone "$IDLE" && break
+        sleep 10
+    done
+    TOOK=$(( $(date +%s) - START ))
+    gone "$IDLE" && check "the idle box was reaped (${TOOK}s after create, lease 60s)" ok \
+        || check "the idle box was not reaped after ${TOOK}s" fail
+    sleep $(( START + 150 - $(date +%s) > 0 ? START + 150 - $(date +%s) : 0 ))
+    gone "$BUSY" && check "the box with an open exec was reaped" fail \
+        || check "the box with an open exec is kept ($(( $(date +%s) - START ))s, lease 60s)" ok
+    wait "$BUSY_EXEC" || true
+    END=$(date +%s)
+    for _ in $(seq 1 20); do
+        gone "$BUSY" && break
+        sleep 10
+    done
+    gone "$BUSY" && check "the box was reaped after its exec ended ($(( $(date +%s) - END ))s later)" ok \
+        || check "the box was not reaped after its exec ended" fail
+else
+    check "create the reaper boxes" fail
+fi
+
+log "quotas: 3 boxes and 3 GB per token"
+quota() { # BOXES MEM_GB
+    printf '%s\n' "sed -i -e 's/^max_boxes_per_token = .*/max_boxes_per_token = $1/' \
+        -e 's/^max_mem_gb_per_token = .*/max_mem_gb_per_token = $2/' /etc/pve/priv/proxbox/config.toml" \
+        "systemctl restart proxbox" | node
+    for _ in $(seq 1 30); do
+        curl -sk --max-time 3 "$E2E_URL/api/v1/version" >/dev/null && return 0
+        sleep 2
+    done
+}
+quota 3 3
+# create_refused WHAT EXPECTED ARGS...: a create that must fail with
+# EXPECTED in its message.
+create_refused() {
+    local what="$1" expected="$2" msg
+    shift 2
+    if msg="$("$CLI" create --cpu 1 --disk 4 "$@" 2>&1)"; then
+        check "$what" fail
+        return
+    fi
+    echo "$msg" >> "$LOG"
+    echo "$msg" | grep -q "$expected" && check "$what" ok || check "$what (got: $msg)" fail
+}
+S1="$(new_box "s1-$TOKEN_NAME")" || S1=""
+S2="$(new_box "s2-$TOKEN_NAME")" || S2=""
+create_refused "memory quota refuses 2 GB more than the 3 GB limit" "limit of 3 GB" --name "s3-$TOKEN_NAME" --mem 2
+S3="$(new_box "s3-$TOKEN_NAME")" || S3=""
+[ -n "$S1" ] && [ -n "$S2" ] && [ -n "$S3" ] && check "three 1 GB boxes fit in the quota" ok \
+    || check "three 1 GB boxes fit in the quota" fail
+create_refused "box count quota refuses a 4th box" "the limit is 3" --name "s4-$TOKEN_NAME" --mem 1
+quota 10 64
+
+log "sweep deletes the caller's boxes and nothing else"
+OTHER_TOKEN="${TOKEN_NAME}b"
+OTHER_SECRET="$(make_token "$OTHER_TOKEN")"
+PROXBOX_TOKEN_SECRET="$OTHER_SECRET" "$CLI" login "$E2E_URL" --token-id "$E2E_USER!$OTHER_TOKEN" \
+    --fingerprint "$FINGERPRINT" --name e2e-other >>"$LOG" 2>&1
+OTHER="$(PROXBOX_CONTEXT=e2e-other new_box "other-$TOKEN_NAME")" || OTHER=""
+export PROXBOX_CONTEXT=e2e
+"$CLI" sweep --yes 2>&1 | tee -a "$LOG"
+[ "$(box_count)" = 0 ] && check "sweep deleted all of the caller's boxes" ok || check "sweep left boxes behind" fail
+[ -n "$OTHER" ] && ! PROXBOX_CONTEXT=e2e-other gone "$OTHER" && check "sweep kept another token's box" ok \
+    || check "sweep kept another token's box" fail
+PROXBOX_CONTEXT=e2e-other "$CLI" delete "$OTHER" >>"$LOG" 2>&1 || true
+
+log "remove the test tokens"
+remove_token "$TOKEN_NAME"
+remove_token "$OTHER_TOKEN"
 
 {
     echo "run: $RUN"
