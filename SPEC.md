@@ -1,9 +1,8 @@
 # Spec: proxbox
 
-Status: phase 1 is released as 0.1.1 (install, `init`, `login`, `create`,
-`list`, `delete`). Phase 2 (`exec`, `push`, `pull`) and phase 3 (leases,
-reaper, `sweep`, quotas, firewall group) are implemented. Phases 4 to 6 are
-not started.
+Status: phases 1 to 3 are released as 0.2.0 (install, `init`, `login`,
+`create`, `list`, `delete`, `exec`, `push`, `pull`, leases, reaper, `sweep`,
+quotas, firewall groups). Phases 4 to 6 are not started.
 
 ## Objective
 
@@ -277,9 +276,10 @@ Licence: AGPL-3.0.
 ## Tech stack
 
 Rust 2024 (1.88 or later). `tokio`, `axum`, `axum-server`, `reqwest`,
-`tokio-tungstenite`, `rustls` with the `aws-lc-rs` provider, `clap`, `serde`,
-`nix` for namespaces and ptys. MCP via the official Rust SDK (`rmcp`), to be
-confirmed in phase 5. Packaging with `cargo-deb`.
+`tokio-tungstenite`, `futures-util` for WebSocket streams, `rustls` with the
+`aws-lc-rs` provider, `clap`, `serde`, `nix` for namespaces and ptys. MCP via
+the official Rust SDK (`rmcp`), to be confirmed in phase 5. Packaging with
+`cargo-deb`.
 Task runner: `just`.
 
 ## Commands
@@ -371,8 +371,9 @@ node, and forwarding between nodes is dropped.
 - PID 1 of a box is the image's own `sleep infinity`, set as the container
   entrypoint. Images must contain `sleep`; a host-provided init would put
   proxbox files in the box.
+- Phase 4 test cluster: two nested Proxmox VE nodes on a37 boxes, joined
+  with `pvecm`. No real cluster is used for tests.
 
 ## Open questions
 
 1. Persistent `/work` volume per box or per project: now or later.
-2. A two-node test cluster for phase 4.
