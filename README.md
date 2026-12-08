@@ -4,7 +4,8 @@ Disposable Linux boxes on your own Proxmox VE nodes, for people and AI agents.
 
 ```sh
 proxbox create --cpu 2 --mem 4     # prints a box ID
-proxbox list
+proxbox exec ID -- uname -a
+proxbox push ID ./build.sh /root/
 proxbox delete ID
 ```
 
@@ -14,8 +15,8 @@ itself provides users, API tokens, permissions, certificates, networking,
 image pulls and box state, so there is no separate server, database or agent
 inside the boxes.
 
-Status: early. Box create, list and delete work. Running commands in boxes,
-file transfer, idle reaping and MCP come next; see [SPEC.md](SPEC.md).
+Status: early. Box create, list, delete, exec, push and pull work. Idle
+reaping, multi-node forwarding and MCP come next; see [SPEC.md](SPEC.md).
 
 ---
 
@@ -74,8 +75,25 @@ owner or lease.
 proxbox login https://node1.example.com:8009
 proxbox create --name build --cpu 4 --mem 8 --disk 20 --image docker.io/library/debian:trixie
 proxbox list
+proxbox exec build -- sh -c 'apt-get update && apt-get install -y make'
+proxbox push build ./src.tar.gz /root/
+proxbox pull build /root/out.bin ./out.bin
 proxbox delete build
 ```
+
+`exec` runs the command directly, not through a shell, as root unless
+`--user NAME|UID` says otherwise, in `/`, with the image's environment plus
+`HOME`, `USER` and `LOGNAME`. Your standard input goes to the command and its
+output comes back on the matching stream. The exit code is the command's own,
+124 when `--timeout SECONDS` stopped it, or 255 when proxbox could not run
+it. If the connection drops, the command is stopped, with the processes it
+started that stay in its process group.
+
+`push` and `pull` copy one regular file and check its SHA-256 at both ends;
+the file appears under its final name only after the check passes. Paths in
+the box are absolute; a path that is a directory takes the file under its
+own name. Files are written as the box's root user, keep their permission
+bits, and cannot reach outside the box through `..`, symlinks or `/proc`.
 
 `login` shows the node certificate's SHA-256 fingerprint for you to compare
 with the one in the Proxmox web UI, then saves it. From then on the CLI

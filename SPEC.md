@@ -1,7 +1,8 @@
 # Spec: proxbox
 
-Status: phase 1 is done and released as 0.1.1 (install, `init`, `login`,
-`create`, `list`, `delete`). Phases 2 to 6 are not started.
+Status: phase 1 is released as 0.1.1 (install, `init`, `login`, `create`,
+`list`, `delete`). Phase 2 (`exec`, `push`, `pull`) is implemented. Phases 3
+to 6 are not started.
 
 ## Objective
 
@@ -149,15 +150,31 @@ used only to find boxes.
 
 ### Exec, files and shell
 
-- **exec:** the worker starts `lxc-attach -n VMID --clear-env [--uid U --gid G]
-  -- ARGV...`. LXC applies the container's AppArmor profile, seccomp filter,
-  cgroup and capability limits, as it does for `pct exec`; proxbox does not
-  reimplement them. Output and the exit code stream back over WebSocket.
+- **exec:** the worker starts `lxc-attach -n VMID --clear-env --uid U --gid G
+  -v HOME=.. -v USER=.. -v LOGNAME=.. -v TERM=dumb -- ARGV...`. LXC applies
+  the container's AppArmor profile, seccomp filter, cgroup and capability
+  limits, as it does for `pct exec`; proxbox does not reimplement them.
+  `--clear-env` keeps the image's configured environment, PATH included.
+  The front creates the command's stdin, stdout and stderr pipes and passes
+  them to the worker with `SCM_RIGHTS` over a second, `SOCK_SEQPACKET`,
+  socketpair, so output never passes through the worker. Output and the
+  exit code stream back over WebSocket.
+- **stopping an exec:** signals to `lxc-attach` do not reach the command in
+  the box (checked on Proxmox VE 9.3: it keeps running after `lxc-attach`
+  dies). `lxc-attach` therefore starts in a new process group, which the
+  command inherits. A timeout or a client disconnect sends SIGTERM to the
+  group, then SIGKILL after 2 seconds, before the group leader is reaped.
 - **push, pull:** in-process, with no program run inside the box. The worker
-  opens paths under `/proc/PID/root` of the container's init with `openat2`
-  and `RESOLVE_IN_ROOT`, so symlinks cannot leave the box, and sets file
-  ownership through the container's uid map. Transfers stream and end with a
-  SHA-256 check.
+  opens `/proc/PID/root` of the container's init, checks that the PID is in
+  the container's cgroup, then does every file operation on a new thread
+  that has taken the host IDs of the box's root user and so holds no
+  capabilities. Host root would otherwise reach host-owned files the box can
+  see but not open, such as `/proc/kcore`. Paths resolve with `openat2`,
+  `RESOLVE_IN_ROOT` and `RESOLVE_NO_MAGICLINKS`, so `..`, symlinks and
+  `/proc/*/root` cannot leave the box. Only regular files move. A push
+  writes a temporary file and renames it into place after the size and
+  SHA-256 match; a pull ends with the SHA-256, which the client checks
+  before renaming its own temporary file.
 - **shell:** `lxc-attach` as for exec, with a pty. The owning node keeps the
   pty for 10 minutes after a disconnect, so `proxbox shell ID` reattaches.
   Sessions do not survive a service restart.
