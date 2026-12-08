@@ -2,16 +2,20 @@
 //! every change to Proxmox. It accepts only the typed requests in `ipc`.
 
 use std::collections::HashMap;
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use proxbox_api::meta::{self, BoxMeta};
 use proxbox_api::pve::{Pve, Resource, segment};
-use proxbox_api::types::{BoxInfo, CreateRequest, POOL, TAG};
+use proxbox_api::types::{BoxInfo, CreateRequest, ExecRequest, POOL, PullRequest, PushRequest, TAG};
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 
+use super::attach;
+use super::boxfs::{self, BoxRoot, Transferred};
+use super::fdpass::{self, FdInbox};
 use super::ipc::{ErrorKind, WorkerError, WorkerOp, WorkerReply, err};
 use crate::settings::Settings;
 
@@ -21,6 +25,10 @@ pub struct Worker {
     settings: Settings,
     /// One lock per image, so two creates never pull the same image at once.
     image_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Descriptors the front passed for streaming requests.
+    fds: Arc<FdInbox>,
+    /// Running execs by request ID, to stop them on `Cancel`.
+    execs: std::sync::Mutex<HashMap<u64, oneshot::Sender<()>>>,
 }
 
 /// A create request after validation, with defaults filled in.
@@ -31,15 +39,93 @@ struct Plan {
 }
 
 impl Worker {
-    pub fn new(pve: Pve, node: String, settings: Settings) -> Self {
-        Self { pve, node, settings, image_locks: Mutex::default() }
+    pub fn new(pve: Pve, node: String, settings: Settings, fds: Arc<FdInbox>) -> Self {
+        Self { pve, node, settings, image_locks: Mutex::default(), fds, execs: std::sync::Mutex::default() }
     }
 
-    pub async fn handle(&self, op: WorkerOp) -> Result<WorkerReply, WorkerError> {
+    pub async fn handle(&self, id: u64, op: WorkerOp) -> Result<WorkerReply, WorkerError> {
         match op {
             WorkerOp::Create { owner, request } => self.create(&owner, &request).await.map(WorkerReply::Created),
             WorkerOp::Delete { vmid } => self.delete(vmid).await.map(|()| WorkerReply::Deleted),
+            WorkerOp::Exec { vmid, request } => self.exec(id, vmid, &request).await,
+            WorkerOp::Push { vmid, request } => self.push(id, vmid, request).await.map(transferred),
+            WorkerOp::Pull { vmid, request } => self.pull(id, vmid, request).await.map(transferred),
+            WorkerOp::Cancel { id } => {
+                if let Some(stop) = self.execs.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
+                    let _ = stop.send(());
+                }
+                Ok(WorkerReply::Cancelled)
+            }
         }
+    }
+
+    async fn exec(&self, id: u64, vmid: u32, request: &ExecRequest) -> Result<WorkerReply, WorkerError> {
+        // Take the descriptors first, so they never wait unclaimed.
+        let stdio = self.fds.take(id, 3, fdpass::Kind::Pipe).await?;
+        attach::validate(request)?;
+        let root = self.open_box(vmid).await?;
+        let user = root.user(request.user.as_deref()).await?;
+        drop(root);
+        let (stop, cancel) = oneshot::channel();
+        self.execs.lock().unwrap_or_else(|e| e.into_inner()).insert(id, stop);
+        eprintln!("[exec] VMID {vmid} as {}: {}", user.name, request.argv.first().map_or("", String::as_str));
+        let result = attach::run(vmid, &user, request, stdio, cancel).await;
+        self.execs.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        result
+    }
+
+    async fn push(&self, id: u64, vmid: u32, request: PushRequest) -> Result<Transferred, WorkerError> {
+        let data = self.data_socket(id).await?;
+        boxfs::check_box_path(&request.path)?;
+        if request.sha256.len() != 64 || !request.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(err(ErrorKind::Invalid, "sha256 must be 64 hex digits".to_owned()));
+        }
+        let root = self.open_box(vmid).await?;
+        let PushRequest { path, name, mode, size, sha256 } = request;
+        let done = root.push(path, name, mode, size, sha256.to_ascii_lowercase(), data).await?;
+        eprintln!("[push] VMID {vmid}: {} ({} bytes)", done.path, done.size);
+        Ok(done)
+    }
+
+    async fn pull(&self, id: u64, vmid: u32, request: PullRequest) -> Result<Transferred, WorkerError> {
+        let data = self.data_socket(id).await?;
+        boxfs::check_box_path(&request.path)?;
+        let root = self.open_box(vmid).await?;
+        let done = root.pull(request.path, data).await?;
+        eprintln!("[pull] VMID {vmid}: {} ({} bytes)", done.path, done.size);
+        Ok(done)
+    }
+
+    /// The socket a push or pull request carried, in blocking mode for the
+    /// file thread.
+    async fn data_socket(&self, id: u64) -> Result<UnixStream, WorkerError> {
+        let fd = self.fds.take(id, 1, fdpass::Kind::Socket).await?.pop().expect("take returns the count asked for");
+        let socket = UnixStream::from(fd);
+        socket.set_nonblocking(false).map_err(|e| err(ErrorKind::Failed, format!("bad data socket: {e}")))?;
+        Ok(socket)
+    }
+
+    /// The root of a running box on this node.
+    async fn open_box(&self, vmid: u32) -> Result<BoxRoot, WorkerError> {
+        self.local_box(vmid).await?;
+        #[derive(Deserialize)]
+        struct Current {
+            status: String,
+            pid: Option<Value>,
+        }
+        let path = format!("/nodes/{}/lxc/{vmid}/status/current", segment(&self.node));
+        let current: Current = self.pve.get(&path, &[]).await?;
+        if current.status != "running" {
+            return Err(err(ErrorKind::Invalid, format!("box VMID {vmid} is {}, not running", current.status)));
+        }
+        // Proxmox sends the PID as a number or a string depending on version.
+        let pid = current
+            .pid
+            .and_then(|p| p.as_u64().or_else(|| p.as_str().and_then(|s| s.parse().ok())))
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|&p| p > 1)
+            .ok_or_else(|| err(ErrorKind::Failed, format!("Proxmox reports no PID for running box VMID {vmid}")))?;
+        BoxRoot::open(vmid, pid)
     }
 
     async fn create(&self, owner: &str, request: &CreateRequest) -> Result<BoxInfo, WorkerError> {
@@ -206,6 +292,14 @@ impl Worker {
     }
 
     async fn delete(&self, vmid: u32) -> Result<(), WorkerError> {
+        self.local_box(vmid).await?;
+        self.destroy(&self.node, vmid).await?;
+        eprintln!("[delete] VMID {vmid}");
+        Ok(())
+    }
+
+    /// Checks that `vmid` is a box (pool, tag and metadata) on this node.
+    async fn local_box(&self, vmid: u32) -> Result<(), WorkerError> {
         let guests = self.pve.guests().await?;
         let resource = guests
             .into_iter()
@@ -221,8 +315,6 @@ impl Worker {
         if meta_of(&self.pve.lxc_config(&node, vmid).await?).is_none() {
             return Err(err(ErrorKind::Invalid, format!("VMID {vmid} has no proxbox metadata")));
         }
-        self.destroy(&node, vmid).await?;
-        eprintln!("[delete] VMID {vmid}");
         Ok(())
     }
 
@@ -252,6 +344,10 @@ impl Worker {
         let status = self.pve.lxc_status(&node, vmid).await?;
         Ok(box_info(&m, vmid, &node, &config, status))
     }
+}
+
+fn transferred(t: Transferred) -> WorkerReply {
+    WorkerReply::Transferred { path: t.path, size: t.size, sha256: t.sha256, mode: t.mode }
 }
 
 /// Builds the API view of a box from its own config and live status, not

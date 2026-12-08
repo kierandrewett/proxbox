@@ -6,11 +6,15 @@
 //! front faces the network; the worker holds the service token and does the
 //! privileged work. This mirrors the `pveproxy`/`pvedaemon` split.
 
+mod attach;
+mod boxfs;
+mod fdpass;
 pub mod front;
 pub mod ipc;
+mod stream;
 pub mod worker;
 
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,8 +32,10 @@ use crate::paths;
 use crate::settings::Settings;
 use ipc::{FrontInit, WorkerResponse};
 
-/// File descriptor the front finds its end of the socketpair on.
-pub const FRONT_FD: i32 = 3;
+/// File descriptor the front finds its end of the request socketpair on.
+pub const FRONT_FD: RawFd = 3;
+/// File descriptor the front finds its end of the descriptor socketpair on.
+pub const FRONT_FDS_FD: RawFd = 4;
 
 pub async fn run() -> anyhow::Result<()> {
     // SAFETY: geteuid has no preconditions.
@@ -54,13 +60,19 @@ pub async fn run() -> anyhow::Result<()> {
     let pve_fingerprint = leaf_fingerprint(&tls_cert_pem).with_context(|| format!("no certificate in {cert_path}"))?;
 
     let pve = Pve::connect(paths::PVE_API, &pve_fingerprint, format!("PVEAPIToken={token}"))?;
-    let worker = Arc::new(worker::Worker::new(pve, node.clone(), settings.clone()));
+    let inbox = Arc::new(fdpass::FdInbox::new());
+    let worker = Arc::new(worker::Worker::new(pve, node.clone(), settings.clone(), inbox.clone()));
 
     let (ours, theirs) = std::os::unix::net::UnixStream::pair().context("cannot create the worker socketpair")?;
-    let mut front = spawn_front(&theirs)?;
-    drop(theirs);
+    let (our_fds, their_fds) = fdpass::pair()?;
+    let mut front = spawn_front(theirs.into(), their_fds)?;
     ours.set_nonblocking(true)?;
     let (mut reader, mut writer) = ipc::split(UnixStream::from_std(ours)?);
+    tokio::spawn(async move {
+        if let Err(e) = inbox.run(our_fds).await {
+            eprintln!("[worker] {e:#}");
+        }
+    });
 
     let init = FrontInit { node: node.clone(), settings, tls_cert_pem, tls_key_pem, pve_fingerprint };
     ipc::write_line(&mut writer, &init).await?;
@@ -77,7 +89,7 @@ pub async fn run() -> anyhow::Result<()> {
                 let worker = worker.clone();
                 let writer = writer.clone();
                 tokio::spawn(async move {
-                    let result = worker.handle(request.op).await;
+                    let result = worker.handle(request.id, request.op).await;
                     let response = WorkerResponse { id: request.id, result };
                     if let Err(e) = ipc::write_line(&mut *writer.lock().await, &response).await {
                         eprintln!("[worker] cannot answer request {}: {e:#}", request.id);
@@ -96,31 +108,36 @@ pub async fn run() -> anyhow::Result<()> {
     }
 }
 
-/// Starts `proxbox __front` as the service user with `socket` on fd 3.
-fn spawn_front(socket: &std::os::unix::net::UnixStream) -> anyhow::Result<tokio::process::Child> {
+/// Starts `proxbox __front` as the service user with `requests` on fd 3 and
+/// `fds` on fd 4. Both are closed in this process once the front has them.
+fn spawn_front(requests: OwnedFd, fds: OwnedFd) -> anyhow::Result<tokio::process::Child> {
     let user = nix::unistd::User::from_name(paths::SERVICE_USER)
         .context("cannot look up the proxbox system user")?
         .with_context(|| format!("system user {} is missing; reinstall the proxbox package", paths::SERVICE_USER))?;
-    let fd = socket.as_raw_fd();
+    let (requests_fd, fds_fd) = (requests.as_raw_fd(), fds.as_raw_fd());
     let mut command = tokio::process::Command::new("/proc/self/exe");
     command.arg("__front").uid(user.uid.as_raw()).gid(user.gid.as_raw()).kill_on_drop(true);
     // SAFETY: the closure runs between fork and exec and calls only
-    // async-signal-safe functions (dup2, fcntl).
+    // async-signal-safe functions (fcntl, dup2).
     unsafe {
         command.pre_exec(move || {
-            if fd == FRONT_FD {
-                // dup2 onto itself keeps close-on-exec set; clear it instead.
-                let flags = libc::fcntl(fd, libc::F_GETFD);
-                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            } else if libc::dup2(fd, FRONT_FD) < 0 {
+            // Move both out of the way first, so placing one cannot close
+            // the other; dup2 then clears close-on-exec on the copies.
+            let high_requests = libc::fcntl(requests_fd, libc::F_DUPFD_CLOEXEC, 10);
+            let high_fds = libc::fcntl(fds_fd, libc::F_DUPFD_CLOEXEC, 10);
+            if high_requests < 0
+                || high_fds < 0
+                || libc::dup2(high_requests, FRONT_FD) < 0
+                || libc::dup2(high_fds, FRONT_FDS_FD) < 0
+            {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
         });
     }
-    command.spawn().context("cannot start the front process")
+    let child = command.spawn().context("cannot start the front process")?;
+    drop((requests, fds));
+    Ok(child)
 }
 
 /// The local node name, from the `/etc/pve/local` link.

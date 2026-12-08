@@ -3,9 +3,10 @@
 //! token, and asks the worker for every change.
 
 use std::net::SocketAddr;
-use std::os::fd::FromRawFd;
+use std::os::fd::{FromRawFd, OwnedFd};
 
 use anyhow::{Context, bail};
+use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -16,9 +17,10 @@ use proxbox_api::pve::{Pve, Resource};
 use proxbox_api::types::{API_VERSION, BoxInfo, CreateRequest, ErrorBody, POOL, WhoAmI};
 use serde_json::json;
 
-use super::FRONT_FD;
+use super::fdpass::FdSender;
 use super::ipc::{self, ErrorKind, FrontInit, WorkerClient, WorkerOp, WorkerReply};
 use super::worker::{box_info, meta_of};
+use super::{FRONT_FD, FRONT_FDS_FD, stream};
 use crate::paths;
 
 /// Privileges on `/pool/proxbox` that every box command needs. They make up
@@ -37,13 +39,15 @@ pub async fn run() -> anyhow::Result<()> {
     if unsafe { libc::geteuid() } == 0 {
         bail!("the front must not run as root; start `proxbox serve` instead");
     }
-    // SAFETY: the worker starts the front with its socket on FRONT_FD and
-    // nothing else in this process owns that descriptor.
-    let socket = unsafe { std::os::unix::net::UnixStream::from_raw_fd(FRONT_FD) };
+    // SAFETY: the worker starts the front with its sockets on FRONT_FD and
+    // FRONT_FDS_FD and nothing else in this process owns those descriptors.
+    let (socket, fds) =
+        unsafe { (std::os::unix::net::UnixStream::from_raw_fd(FRONT_FD), OwnedFd::from_raw_fd(FRONT_FDS_FD)) };
     socket.set_nonblocking(true)?;
     let (mut reader, writer) = ipc::split(tokio::net::UnixStream::from_std(socket)?);
     let init: FrontInit = ipc::read_line(&mut reader).await?.context("the worker sent no settings")?;
-    let worker = WorkerClient::start(reader, writer);
+    // The worker made the descriptor socket non-blocking; the flag came with it.
+    let worker = WorkerClient::start(reader, writer, FdSender::new(fds)?);
 
     let _ = (*proxbox_api::tls::provider()).clone().install_default();
     let pve = Pve::connect(paths::PVE_API, &init.pve_fingerprint, String::new())?;
@@ -62,6 +66,9 @@ pub async fn run() -> anyhow::Result<()> {
         .route("/api/v1/whoami", get(whoami))
         .route("/api/v1/boxes", get(list).post(create))
         .route("/api/v1/boxes/{key}", axum::routing::delete(delete))
+        .route("/api/v1/boxes/{key}/exec", get(exec))
+        .route("/api/v1/boxes/{key}/push", get(push))
+        .route("/api/v1/boxes/{key}/pull", get(pull))
         .with_state(state);
 
     eprintln!("[front] listening on {addr}");
@@ -216,13 +223,73 @@ async fn delete(
 ) -> Result<StatusCode, ApiError> {
     let caller = authenticate(&state, &headers).await?;
     caller.require_user_role()?;
-    let boxes = owned_boxes(&caller).await?;
-    let matches: Vec<&BoxInfo> = boxes.iter().filter(|b| b.id == key || b.name == key).collect();
-    let target = match matches.as_slice() {
-        [one] => *one,
-        [] => return Err(ApiError(StatusCode::NOT_FOUND, format!("no box {key}"))),
-        _ => return Err(ApiError(StatusCode::CONFLICT, format!("{key} names more than one box; use the ID"))),
-    };
+    let target = owned_box(&caller, &key).await?;
     state.worker.call(WorkerOp::Delete { vmid: target.vmid }).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The caller's box named `key` (ID or name).
+async fn owned_box(caller: &Caller, key: &str) -> Result<BoxInfo, ApiError> {
+    let mut matches: Vec<BoxInfo> =
+        owned_boxes(caller).await?.into_iter().filter(|b| b.id == key || b.name == key).collect();
+    match matches.len() {
+        1 => Ok(matches.remove(0)),
+        0 => Err(ApiError(StatusCode::NOT_FOUND, format!("no box {key}"))),
+        _ => Err(ApiError(StatusCode::CONFLICT, format!("{key} names more than one box; use the ID"))),
+    }
+}
+
+/// The VMID of the caller's running box `key` on this node, after checking
+/// that the caller holds `VM.Console` on that container.
+async fn attachable_box(state: &AppState, headers: &HeaderMap, key: &str) -> Result<u32, ApiError> {
+    let caller = authenticate(state, headers).await?;
+    caller.require_user_role()?;
+    let target = owned_box(&caller, key).await?;
+    if target.node != state.node {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            format!("box {key} is on node {}; connect to that node", target.node),
+        ));
+    }
+    if target.status != "running" {
+        return Err(ApiError(StatusCode::CONFLICT, format!("box {key} is {}, not running", target.status)));
+    }
+    let privileges = caller.pve.privileges(&format!("/vms/{}", target.vmid)).await?;
+    if !privileges.iter().any(|p| p == "VM.Console") {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            format!("token {} lacks VM.Console on box {key}", caller.token_id),
+        ));
+    }
+    Ok(target.vmid)
+}
+
+async fn exec(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+    upgrade: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    let vmid = attachable_box(&state, &headers, &key).await?;
+    Ok(upgrade.on_upgrade(move |socket| stream::exec(state.worker, vmid, socket)))
+}
+
+async fn push(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+    upgrade: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    let vmid = attachable_box(&state, &headers, &key).await?;
+    Ok(upgrade.on_upgrade(move |socket| stream::push(state.worker, vmid, socket)))
+}
+
+async fn pull(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+    upgrade: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    let vmid = attachable_box(&state, &headers, &key).await?;
+    Ok(upgrade.on_upgrade(move |socket| stream::pull(state.worker, vmid, socket)))
 }

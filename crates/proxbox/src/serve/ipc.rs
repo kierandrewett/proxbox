@@ -2,20 +2,23 @@
 //!
 //! One JSON object per line. The worker sends `FrontInit` once, then answers
 //! each `WorkerRequest` with a `WorkerResponse` carrying the same `id`.
-//! Requests may be answered out of order.
+//! Requests may be answered out of order. Streaming requests also carry
+//! file descriptors, sent ahead of them through `fdpass`.
 
 use std::collections::HashMap;
+use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context;
-use proxbox_api::types::{BoxInfo, CreateRequest};
+use proxbox_api::types::{BoxInfo, CreateRequest, ExecRequest, PullRequest, PushRequest};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{Mutex, oneshot};
 
+use super::fdpass::FdSender;
 use crate::settings::Settings;
 
 /// Everything the front needs, sent by the worker before the first request.
@@ -34,8 +37,34 @@ pub struct FrontInit {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum WorkerOp {
-    Create { owner: String, request: CreateRequest },
-    Delete { vmid: u32 },
+    Create {
+        owner: String,
+        request: CreateRequest,
+    },
+    Delete {
+        vmid: u32,
+    },
+    /// Runs a command in the box. Descriptors: the command's stdin, stdout
+    /// and stderr. Answered when the command ends.
+    Exec {
+        vmid: u32,
+        request: ExecRequest,
+    },
+    /// Writes a file into the box from the one descriptor, a socket the
+    /// front writes the file into and then shuts down.
+    Push {
+        vmid: u32,
+        request: PushRequest,
+    },
+    /// Reads a file from the box into the one descriptor, a socket.
+    Pull {
+        vmid: u32,
+        request: PullRequest,
+    },
+    /// Stops the exec started by request `id`, because its client left.
+    Cancel {
+        id: u64,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -49,6 +78,9 @@ pub struct WorkerRequest {
 pub enum WorkerReply {
     Created(BoxInfo),
     Deleted,
+    Exited { code: i32, timed_out: bool },
+    Transferred { path: String, size: u64, sha256: String, mode: u32 },
+    Cancelled,
 }
 
 /// Why a worker request failed. `kind` lets the front choose an HTTP status.
@@ -97,14 +129,29 @@ type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<WorkerReply, Worker
 #[derive(Clone)]
 pub struct WorkerClient {
     writer: Arc<Mutex<OwnedWriteHalf>>,
+    fds: Arc<FdSender>,
     pending: Pending,
     next: Arc<AtomicU64>,
+}
+
+/// A request on its way. `id` names it in a later `WorkerOp::Cancel`.
+pub struct Call {
+    pub id: u64,
+    rx: oneshot::Receiver<Result<WorkerReply, WorkerError>>,
+}
+
+impl Call {
+    pub async fn reply(self) -> Result<WorkerReply, WorkerError> {
+        self.rx.await.unwrap_or_else(|_| {
+            Err(WorkerError { kind: ErrorKind::Failed, message: "worker dropped the request".into() })
+        })
+    }
 }
 
 impl WorkerClient {
     /// Starts reading responses. Exits the process when the worker goes away,
     /// because the front cannot do anything useful without it.
-    pub fn start(reader: BufReader<OwnedReadHalf>, writer: OwnedWriteHalf) -> Self {
+    pub fn start(reader: BufReader<OwnedReadHalf>, writer: OwnedWriteHalf, fds: FdSender) -> Self {
         let pending: Pending = Arc::default();
         let reader_pending = pending.clone();
         tokio::spawn(async move {
@@ -127,21 +174,30 @@ impl WorkerClient {
                 }
             }
         });
-        Self { writer: Arc::new(Mutex::new(writer)), pending, next: Arc::new(AtomicU64::new(1)) }
+        Self { writer: Arc::new(Mutex::new(writer)), fds: Arc::new(fds), pending, next: Arc::new(AtomicU64::new(1)) }
     }
 
     pub async fn call(&self, op: WorkerOp) -> Result<WorkerReply, WorkerError> {
+        self.begin(op, &[]).await?.reply().await
+    }
+
+    /// Sends a request with its descriptors and returns without waiting for
+    /// the answer. The worker holds its own copies of `fds` once this returns.
+    pub async fn begin(&self, op: WorkerOp, fds: &[BorrowedFd<'_>]) -> Result<Call, WorkerError> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
-        let sent = write_line(&mut *self.writer.lock().await, &WorkerRequest { id, op }).await;
-        if let Err(e) = sent {
+        let sent = async {
+            if !fds.is_empty() {
+                self.fds.send(id, fds).await?;
+            }
+            write_line(&mut *self.writer.lock().await, &WorkerRequest { id, op }).await
+        };
+        if let Err(e) = sent.await {
             self.pending.lock().await.remove(&id);
             return Err(WorkerError { kind: ErrorKind::Failed, message: format!("{e:#}") });
         }
-        rx.await.unwrap_or_else(|_| {
-            Err(WorkerError { kind: ErrorKind::Failed, message: "worker dropped the request".into() })
-        })
+        Ok(Call { id, rx })
     }
 }
 

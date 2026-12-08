@@ -1,4 +1,5 @@
-//! The client commands: `login`, `create`, `list`, `delete`.
+//! The client commands: `login`, `create`, `list`, `delete`. `exec`, `push`
+//! and `pull` are in `remote`.
 //!
 //! Data goes to stdout (box IDs, tables, JSON); progress and messages go to
 //! stderr, so scripts can capture output cleanly.
@@ -84,18 +85,52 @@ pub fn resolve_context(name: Option<&str>) -> anyhow::Result<Saved> {
 /// HTTP client for one proxbox node.
 pub struct Api {
     http: reqwest::Client,
+    /// TLS settings for WebSocket connections: the same trust, HTTP/1.1 only,
+    /// because the upgrade to WebSocket is an HTTP/1.1 feature.
+    websocket_tls: Arc<rustls::ClientConfig>,
     base: String,
     authorization: String,
 }
 
+/// A WebSocket to a node.
+pub type Socket = tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>;
+
 impl Api {
     pub fn new(context: &Saved) -> anyhow::Result<Self> {
         let config = tls::pinned_or_public_config(context.fingerprint.as_deref())?;
+        let mut websocket_tls = config.clone();
+        websocket_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
         let http = reqwest::Client::builder()
             .use_preconfigured_tls(config)
             .connect_timeout(Duration::from_secs(10))
             .build()?;
-        Ok(Self { http, base: context.url.clone(), authorization: format!("PVEAPIToken={}", context.token) })
+        Ok(Self {
+            http,
+            websocket_tls: Arc::new(websocket_tls),
+            base: context.url.clone(),
+            authorization: format!("PVEAPIToken={}", context.token),
+        })
+    }
+
+    /// Opens a WebSocket to `path` with the caller's token.
+    pub async fn websocket(&self, path: &str) -> anyhow::Result<Socket> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let url = Url::parse(&self.base)?;
+        let tls = connect_tls(&self.base, self.websocket_tls.clone()).await?;
+        let mut request = format!("wss://{}{path}", url.authority()).into_client_request()?;
+        request.headers_mut().insert("Authorization", self.authorization.parse()?);
+        match tokio_tungstenite::client_async(request, tls).await {
+            Ok((socket, _)) => Ok(socket),
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                let body = response.body().as_deref().unwrap_or_default();
+                let message = serde_json::from_slice::<ErrorBody>(body)
+                    .map(|e| e.error)
+                    .unwrap_or_else(|_| String::from_utf8_lossy(body).trim().to_owned());
+                bail!("{message} (HTTP {})", response.status().as_u16());
+            }
+            Err(e) => Err(e).with_context(|| format!("WebSocket to {}{path} failed", self.base)),
+        }
     }
 
     async fn send<T: DeserializeOwned>(
@@ -227,7 +262,7 @@ pub struct CreateArgs {
 pub async fn create(context: Option<&str>, args: CreateArgs) -> anyhow::Result<()> {
     let api = Api::new(&resolve_context(context)?)?;
     let request = CreateRequest {
-        request_id: random_hex(16),
+        request_id: crate::digest::random_hex(16),
         name: args.name,
         cpu: args.cpu,
         mem_gb: args.mem,
@@ -354,6 +389,16 @@ fn normalise_fingerprint_arg(input: &str) -> anyhow::Result<String> {
 
 /// Connects once to read the node certificate before trusting it.
 async fn fetch_certificate(base: &str) -> anyhow::Result<(Vec<u8>, bool)> {
+    let verifier = tls::CertificateCapture::new()?;
+    connect_tls(base, Arc::new(verifier.config()?)).await?;
+    verifier.seen().context("the node sent no certificate")
+}
+
+/// Opens TCP and TLS to the node at `base` with `config`.
+async fn connect_tls(
+    base: &str,
+    config: Arc<rustls::ClientConfig>,
+) -> anyhow::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
     let url = Url::parse(base)?;
     let port = url.port_or_known_default().unwrap_or(DEFAULT_PORT);
     let (connect_host, server_name) = match url.host().context("URL has no host")? {
@@ -365,15 +410,14 @@ async fn fetch_certificate(base: &str) -> anyhow::Result<(Vec<u8>, bool)> {
             (ip.to_string(), rustls::pki_types::ServerName::IpAddress(std::net::IpAddr::V6(ip).into()))
         }
     };
-    let verifier = tls::CertificateCapture::new()?;
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(verifier.config()?));
     let tcp =
         tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect((connect_host.as_str(), port)))
             .await
             .with_context(|| format!("timed out connecting to {base}"))?
             .with_context(|| format!("cannot connect to {base}"))?;
-    connector.connect(server_name, tcp).await.with_context(|| format!("TLS handshake with {base} failed"))?;
-    verifier.seen().context("the node sent no certificate")
+    tcp.set_nodelay(true)?;
+    let connector = tokio_rustls::TlsConnector::from(config);
+    connector.connect(server_name, tcp).await.with_context(|| format!("TLS handshake with {base} failed"))
 }
 
 fn confirm(question: &str) -> anyhow::Result<bool> {
@@ -390,12 +434,6 @@ fn prompt(question: &str) -> anyhow::Result<String> {
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
     Ok(line.trim().to_owned())
-}
-
-fn random_hex(bytes: usize) -> String {
-    let mut buf = vec![0u8; bytes];
-    getrandom::fill(&mut buf).expect("the OS random source is available");
-    buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]

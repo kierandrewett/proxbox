@@ -63,3 +63,78 @@ pub struct WhoAmI {
 pub struct ErrorBody {
     pub error: String,
 }
+
+/// First message on `GET /api/v1/boxes/{key}/exec` (WebSocket).
+///
+/// After it, the client sends standard input as binary messages and
+/// `StreamEvent::Eof` when it ends. The server sends output as binary
+/// messages whose first byte is the stream (`STDOUT` or `STDERR`), then
+/// one `StreamEvent::Exit`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecRequest {
+    /// Program and arguments. Run directly, not through a shell.
+    pub argv: Vec<String>,
+    /// User name or numeric uid in the box. `None` runs as root.
+    pub user: Option<String>,
+    /// Kill the command after this many seconds. `None` sets no limit.
+    pub timeout_secs: Option<u64>,
+}
+
+/// First byte of an exec output message: standard output.
+pub const STDOUT: u8 = 1;
+/// First byte of an exec output message: standard error.
+pub const STDERR: u8 = 2;
+
+/// Exit code `exec` reports when `timeout_secs` ran out, as timeout(1) does.
+pub const TIMED_OUT_CODE: i32 = 124;
+
+/// First message on `GET /api/v1/boxes/{key}/push` (WebSocket). The file
+/// follows as binary messages, then `StreamEvent::Eof`. The server answers
+/// with `StreamEvent::Done` after the file is in place and its SHA-256
+/// matches.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushRequest {
+    /// Absolute path in the box. If it names a directory, the file goes into
+    /// it as `name`.
+    pub path: String,
+    /// File name to use when `path` is a directory.
+    pub name: String,
+    /// Permission bits for the new file.
+    pub mode: u32,
+    pub size: u64,
+    /// Lower-case hex SHA-256 of the whole file.
+    pub sha256: String,
+}
+
+/// First message on `GET /api/v1/boxes/{key}/pull` (WebSocket). The server
+/// sends the file as binary messages, then `StreamEvent::Done`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PullRequest {
+    /// Absolute path of a regular file in the box.
+    pub path: String,
+}
+
+/// Text messages on the exec, push and pull WebSockets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum StreamEvent {
+    /// Client to server: no more standard input, or the whole file was sent.
+    Eof,
+    /// The command ended. `code` is its exit code, or 128 plus the signal
+    /// number that ended it.
+    Exit {
+        code: i32,
+        timed_out: bool,
+    },
+    /// A push or pull finished and the checksum matched. `path` is where the
+    /// file is in the box; `mode` holds its permission bits.
+    Done {
+        path: String,
+        size: u64,
+        sha256: String,
+        mode: u32,
+    },
+    Error {
+        message: String,
+    },
+}
