@@ -12,7 +12,10 @@
 #              "--rootfs-storage local" on a node without LVM, and
 #              "--enable-firewall" on a node whose datacenter firewall is off
 #
-# The node needs net.ipv4.ip_forward=1; e2e/test-node.sh sets it.
+# The node needs net.ipv4.ip_forward=1; e2e/test-node.sh sets it. The host
+# running this script needs python3 with venv (Debian: python3-venv) and
+# internet access: the MCP checks install the Python MCP SDK into a
+# throwaway venv.
 # The run edits the quota settings in /etc/pve/priv/proxbox/config.toml and
 # sets them back to the defaults afterwards.
 #

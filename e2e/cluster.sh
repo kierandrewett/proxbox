@@ -11,7 +11,9 @@
 #   E2E_IMAGE      image to create boxes from (default: the server default)
 #   E2E_INIT_ARGS  extra arguments for `proxbox init`, as for e2e/run.sh
 #
-# Both nodes need net.ipv4.ip_forward=1. The run edits the quota settings in
+# Both nodes need net.ipv4.ip_forward=1. The host running this script needs
+# python3 with venv (Debian: python3-venv) and internet access for the MCP
+# checks. The run edits the quota settings in
 # /etc/pve/priv/proxbox/config.toml and sets them back to the defaults.
 #
 # With two e2e/test-node.sh nodes on the same host, joined with
