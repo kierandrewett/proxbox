@@ -162,6 +162,23 @@ impl Api {
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<T> {
         self.send(Method::GET, path, None::<&()>).await
     }
+
+    pub async fn create(&self, request: &CreateRequest) -> anyhow::Result<BoxInfo> {
+        self.send(Method::POST, "/api/v1/boxes", Some(request)).await
+    }
+
+    pub async fn list(&self) -> anyhow::Result<Vec<BoxInfo>> {
+        self.get("/api/v1/boxes").await
+    }
+
+    pub async fn delete(&self, key: &str) -> anyhow::Result<()> {
+        let path = format!("/api/v1/boxes/{}", proxbox_api::pve::segment(key));
+        self.send::<serde_json::Value>(Method::DELETE, &path, None::<&()>).await.map(drop)
+    }
+
+    pub async fn sweep(&self) -> anyhow::Result<SweepResult> {
+        self.send(Method::POST, "/api/v1/sweep", None::<&()>).await
+    }
 }
 
 #[derive(Debug, clap::Args)]
@@ -273,7 +290,7 @@ pub async fn create(context: Option<&str>, args: CreateArgs) -> anyhow::Result<(
         keep: args.keep,
     };
     eprintln!("Creating box...");
-    let info: BoxInfo = api.send(Method::POST, "/api/v1/boxes", Some(&request)).await?;
+    let info = api.create(&request).await?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&info)?);
     } else {
@@ -285,7 +302,7 @@ pub async fn create(context: Option<&str>, args: CreateArgs) -> anyhow::Result<(
 
 pub async fn list(context: Option<&str>, json: bool) -> anyhow::Result<()> {
     let api = Api::new(&resolve_context(context)?)?;
-    let boxes: Vec<BoxInfo> = api.get("/api/v1/boxes").await?;
+    let boxes = api.list().await?;
     if json {
         println!("{}", serde_json::to_string_pretty(&boxes)?);
         return Ok(());
@@ -315,8 +332,7 @@ pub async fn list(context: Option<&str>, json: bool) -> anyhow::Result<()> {
 
 pub async fn delete(context: Option<&str>, key: &str) -> anyhow::Result<()> {
     let api = Api::new(&resolve_context(context)?)?;
-    let path = format!("/api/v1/boxes/{}", proxbox_api::pve::segment(key));
-    api.send::<serde_json::Value>(Method::DELETE, &path, None::<&()>).await?;
+    api.delete(key).await?;
     eprintln!("Deleted {key}.");
     Ok(())
 }
@@ -326,7 +342,7 @@ pub async fn delete(context: Option<&str>, key: &str) -> anyhow::Result<()> {
 pub async fn sweep(context: Option<&str>, yes: bool, json: bool) -> anyhow::Result<()> {
     let api = Api::new(&resolve_context(context)?)?;
     if !yes && std::io::stdin().is_terminal() {
-        let boxes: Vec<BoxInfo> = api.get("/api/v1/boxes").await?;
+        let boxes = api.list().await?;
         if boxes.is_empty() {
             eprintln!("No boxes.");
             return Ok(());
@@ -337,7 +353,7 @@ pub async fn sweep(context: Option<&str>, yes: bool, json: bool) -> anyhow::Resu
             bail!("nothing deleted");
         }
     }
-    let result: SweepResult = api.send(Method::POST, "/api/v1/sweep", None::<&()>).await?;
+    let result = api.sweep().await?;
     if json {
         println!("{}", serde_json::to_string_pretty(&result)?);
     } else {
@@ -384,7 +400,7 @@ fn age(secs: i64) -> String {
 }
 
 /// Parses 90, 90s, 30m, 6h or 2d into seconds.
-fn parse_duration(input: &str) -> Result<u64, String> {
+pub(crate) fn parse_duration(input: &str) -> Result<u64, String> {
     let input = input.trim();
     let (number, unit) = match input.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
         Some((i, _)) => input.split_at(i),

@@ -1,7 +1,9 @@
-//! The client commands that stream: `exec`, `push` and `pull`.
+//! The operations that stream: `exec`, `push` and `pull`.
 //!
 //! Each opens one WebSocket to the node, sends a JSON request, then moves
-//! bytes. See `proxbox_api::types` for the messages.
+//! bytes. See `proxbox_api::types` for the messages. `run_exec`,
+//! `send_file` and `receive_file` speak the protocol; the CLI commands and
+//! the MCP tools supply the bytes and decide where output goes.
 
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -14,11 +16,177 @@ use proxbox_api::pve::segment;
 use proxbox_api::types::{ExecRequest, PullRequest, PushRequest, STDERR, STDOUT, StreamEvent};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::cli::{Api, Socket, resolve_context};
 use crate::digest::{self, CHUNK};
+
+/// How a command ended.
+#[derive(Debug, Clone, Copy)]
+pub struct Exit {
+    pub code: i32,
+    /// The request's timeout stopped it; `code` is then 124.
+    pub timed_out: bool,
+}
+
+/// What `receive_file` got: checked against the size and SHA-256 the box
+/// sent.
+#[derive(Debug, Clone)]
+pub struct Received {
+    pub size: u64,
+    pub sha256: String,
+    pub mode: u32,
+}
+
+/// Runs `request` in box `id`. Chunks from `stdin` go to the command; the
+/// command's input ends when the channel closes. Each output chunk goes to
+/// `output` with its stream, `STDOUT` or `STDERR`.
+pub async fn run_exec(
+    api: &Api,
+    id: &str,
+    request: &ExecRequest,
+    mut stdin: mpsc::Receiver<Vec<u8>>,
+    mut output: impl FnMut(u8, &[u8]) -> anyhow::Result<()>,
+) -> anyhow::Result<Exit> {
+    let mut socket = api.websocket(&box_path(id, "exec")).await?;
+    socket.send(json(request)?).await?;
+    let (mut sink, mut stream) = socket.split();
+    let mut stdin_open = true;
+    loop {
+        tokio::select! {
+            chunk = stdin.recv(), if stdin_open => match chunk {
+                Some(data) => sink.send(Message::Binary(data.into())).await?,
+                None => {
+                    stdin_open = false;
+                    sink.send(json(&StreamEvent::Eof)?).await?;
+                }
+            },
+            message = stream.next() => match message {
+                Some(Ok(Message::Binary(data))) => match data.split_first() {
+                    Some((&tag, rest)) if tag == STDOUT || tag == STDERR => output(tag, rest)?,
+                    _ => {}
+                },
+                Some(Ok(Message::Text(text))) => match serde_json::from_str::<StreamEvent>(&text)? {
+                    StreamEvent::Exit { code, timed_out } => {
+                        let _ = sink.close().await;
+                        return Ok(Exit { code, timed_out });
+                    }
+                    StreamEvent::Error { message } => bail!("{message}"),
+                    _ => {}
+                },
+                Some(Ok(Message::Close(_))) | None => bail!("the node closed the connection before the command ended"),
+                Some(Err(e)) => return Err(e).context("connection to the node failed"),
+                Some(Ok(_)) => {}
+            }
+        }
+    }
+}
+
+/// Sends `source` into box `id` as `request` describes it, and returns the
+/// path the box wrote, after the box's size and SHA-256 match the request.
+pub async fn send_file(
+    api: &Api,
+    id: &str,
+    request: &PushRequest,
+    mut source: impl AsyncRead + Unpin,
+) -> anyhow::Result<String> {
+    let mut socket = api.websocket(&box_path(id, "push")).await?;
+    socket.send(json(request)?).await?;
+    let (mut sink, stream) = socket.split();
+    // The node answers early only on an error; watch for that while sending.
+    let mut answer = tokio::spawn(next_event(stream));
+    let mut buf = vec![0u8; CHUNK];
+    let mut answered = None;
+    loop {
+        let n = source.read(&mut buf).await.context("cannot read the file to send")?;
+        if n == 0 {
+            break;
+        }
+        tokio::select! {
+            sent = sink.send(Message::Binary(buf[..n].to_vec().into())) => if sent.is_err() { break },
+            event = &mut answer => { answered = Some(event); break }
+        }
+    }
+    let event = match answered {
+        Some(event) => event??,
+        None => {
+            let _ = sink.send(json(&StreamEvent::Eof)?).await;
+            answer.await??
+        }
+    };
+    let _ = sink.close().await;
+    match event {
+        StreamEvent::Done { path, size, sha256, .. } => {
+            if size != request.size || sha256 != request.sha256 {
+                bail!(
+                    "the box has {size} bytes with SHA-256 {sha256}; expected {} bytes with {}",
+                    request.size,
+                    request.sha256
+                );
+            }
+            Ok(path)
+        }
+        StreamEvent::Error { message } => bail!("{message}"),
+        other => bail!("unexpected answer {other:?}"),
+    }
+}
+
+/// Reads file `remote` from box `id` into `sink`. Fails past `limit` bytes
+/// and when the size or SHA-256 differ from what the box sent. On failure
+/// `sink` may hold part of the file.
+pub async fn receive_file(
+    api: &Api,
+    id: &str,
+    remote: &str,
+    sink: &mut (impl AsyncWrite + Unpin),
+    limit: Option<u64>,
+) -> anyhow::Result<Received> {
+    let mut socket = api.websocket(&box_path(id, "pull")).await?;
+    socket.send(json(&PullRequest { path: remote.to_owned() })?).await?;
+    let result = receive_into(&mut socket, sink, limit).await;
+    let _ = socket.close(None).await;
+    result
+}
+
+async fn receive_into(
+    socket: &mut Socket,
+    sink: &mut (impl AsyncWrite + Unpin),
+    limit: Option<u64>,
+) -> anyhow::Result<Received> {
+    let mut hasher = Sha256::new();
+    let mut size = 0u64;
+    loop {
+        match socket.next().await {
+            Some(Ok(Message::Binary(data))) => {
+                size += data.len() as u64;
+                if let Some(limit) = limit
+                    && size > limit
+                {
+                    bail!("the file is larger than {limit} bytes");
+                }
+                sink.write_all(&data).await.context("cannot write the received file")?;
+                hasher.update(&data);
+            }
+            Some(Ok(Message::Text(text))) => match serde_json::from_str::<StreamEvent>(&text)? {
+                StreamEvent::Done { size: sent, sha256, mode, .. } => {
+                    let ours = digest::hex(&hasher.finalize());
+                    if sent != size || sha256 != ours {
+                        bail!("received {size} bytes with SHA-256 {ours}; the box sent {sent} bytes with {sha256}");
+                    }
+                    sink.flush().await?;
+                    return Ok(Received { size, sha256: ours, mode });
+                }
+                StreamEvent::Error { message } => bail!("{message}"),
+                _ => {}
+            },
+            Some(Ok(Message::Close(_))) | None => bail!("the node closed the connection before the file was complete"),
+            Some(Err(e)) => return Err(e).context("connection to the node failed"),
+            Some(Ok(_)) => {}
+        }
+    }
+}
 
 #[derive(Debug, clap::Args)]
 pub struct ExecArgs {
@@ -39,63 +207,34 @@ pub struct ExecArgs {
 /// to the command; its output comes back on the matching local stream.
 pub async fn exec(context: Option<&str>, args: ExecArgs) -> anyhow::Result<i32> {
     let api = Api::new(&resolve_context(context)?)?;
-    let mut socket = api.websocket(&box_path(&args.id, "exec")).await?;
     let request = ExecRequest { argv: args.command, user: args.user, timeout_secs: args.timeout };
-    socket.send(json(&request)?).await?;
-    let (mut sink, mut stream) = socket.split();
 
     // A plain thread reads stdin: a blocked read there cannot keep the
     // process alive once the command has finished.
-    let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::channel::<Option<Vec<u8>>>(4);
+    let (stdin_tx, stdin_rx) = mpsc::channel::<Vec<u8>>(4);
     std::thread::spawn(move || {
         let mut stdin = std::io::stdin().lock();
         let mut buf = vec![0u8; CHUNK];
-        loop {
-            let chunk = match stdin.read(&mut buf) {
-                Ok(0) | Err(_) => None,
-                Ok(n) => Some(buf[..n].to_vec()),
-            };
-            let last = chunk.is_none();
-            if stdin_tx.blocking_send(chunk).is_err() || last {
+        while let Ok(n @ 1..) = stdin.read(&mut buf) {
+            if stdin_tx.blocking_send(buf[..n].to_vec()).is_err() {
                 return;
             }
         }
     });
 
-    let mut stdin_open = true;
-    loop {
-        tokio::select! {
-            chunk = stdin_rx.recv(), if stdin_open => match chunk {
-                Some(Some(data)) => sink.send(Message::Binary(data.into())).await?,
-                _ => {
-                    stdin_open = false;
-                    sink.send(json(&StreamEvent::Eof)?).await?;
-                }
-            },
-            message = stream.next() => match message {
-                Some(Ok(Message::Binary(data))) => match data.split_first() {
-                    Some((&STDOUT, rest)) => write_out(&mut std::io::stdout().lock(), rest)?,
-                    Some((&STDERR, rest)) => write_out(&mut std::io::stderr().lock(), rest)?,
-                    _ => {}
-                },
-                Some(Ok(Message::Text(text))) => match serde_json::from_str::<StreamEvent>(&text)? {
-                    StreamEvent::Exit { code, timed_out } => {
-                        if timed_out {
-                            let secs = request.timeout_secs.unwrap_or_default();
-                            eprintln!("proxbox: the command ran longer than {secs}s and was stopped");
-                        }
-                        let _ = sink.close().await;
-                        return Ok(code);
-                    }
-                    StreamEvent::Error { message } => bail!("{message}"),
-                    _ => {}
-                },
-                Some(Ok(Message::Close(_))) | None => bail!("the node closed the connection before the command ended"),
-                Some(Err(e)) => return Err(e).context("connection to the node failed"),
-                Some(Ok(_)) => {}
-            }
+    let exit = run_exec(&api, &args.id, &request, stdin_rx, |tag, data| {
+        if tag == STDOUT {
+            write_out(&mut std::io::stdout().lock(), data)
+        } else {
+            write_out(&mut std::io::stderr().lock(), data)
         }
+    })
+    .await?;
+    if exit.timed_out {
+        let secs = request.timeout_secs.unwrap_or_default();
+        eprintln!("proxbox: the command ran longer than {secs}s and was stopped");
     }
+    Ok(exit.code)
 }
 
 /// Copies a local file into a box. `remote` is an absolute path, or an
@@ -115,45 +254,11 @@ pub async fn push(context: Option<&str>, id: &str, local: &Path, remote: &str) -
         size,
         sha256: sha256.clone(),
     };
-
     let api = Api::new(&resolve_context(context)?)?;
-    let mut socket = api.websocket(&box_path(id, "push")).await?;
-    socket.send(json(&request)?).await?;
-    let (mut sink, stream) = socket.split();
-    // The node answers early only on an error; watch for that while sending.
-    let mut answer = tokio::spawn(next_event(stream));
-    let mut file = tokio::fs::File::open(local).await.with_context(|| format!("cannot open {}", local.display()))?;
-    let mut buf = vec![0u8; CHUNK];
-    let mut answered = None;
-    loop {
-        let n = file.read(&mut buf).await.with_context(|| format!("cannot read {}", local.display()))?;
-        if n == 0 {
-            break;
-        }
-        tokio::select! {
-            sent = sink.send(Message::Binary(buf[..n].to_vec().into())) => if sent.is_err() { break },
-            event = &mut answer => { answered = Some(event); break }
-        }
-    }
-    let event = match answered {
-        Some(event) => event??,
-        None => {
-            let _ = sink.send(json(&StreamEvent::Eof)?).await;
-            answer.await??
-        }
-    };
-    let _ = sink.close().await;
-    match event {
-        StreamEvent::Done { path, size: got, sha256: got_sha, .. } => {
-            if got != size || got_sha != sha256 {
-                bail!("the box has {got} bytes with SHA-256 {got_sha}; expected {size} bytes with {sha256}");
-            }
-            eprintln!("Pushed {} to {id}:{path} ({size} bytes, SHA-256 {sha256}).", local.display());
-            Ok(())
-        }
-        StreamEvent::Error { message } => bail!("{message}"),
-        other => bail!("unexpected answer {other:?}"),
-    }
+    let file = tokio::fs::File::open(local).await.with_context(|| format!("cannot open {}", local.display()))?;
+    let path = send_file(&api, id, &request, file).await?;
+    eprintln!("Pushed {} to {id}:{path} ({size} bytes, SHA-256 {sha256}).", local.display());
+    Ok(())
 }
 
 /// Copies a regular file out of a box. `local` may be an existing
@@ -174,50 +279,22 @@ pub async fn pull(context: Option<&str>, id: &str, remote: &str, local: &Path) -
     let temp = dir.join(format!(".{file_name}.proxbox-{}", digest::random_hex(4)));
 
     let api = Api::new(&resolve_context(context)?)?;
-    let mut socket = api.websocket(&box_path(id, "pull")).await?;
-    socket.send(json(&PullRequest { path: remote.to_owned() })?).await?;
-    let result = receive_file(&mut socket, &temp, &target).await;
+    let mut file =
+        tokio::fs::File::create_new(&temp).await.with_context(|| format!("cannot create {}", temp.display()))?;
+    let result = async {
+        let received = receive_file(&api, id, remote, &mut file, None).await?;
+        file.set_permissions(std::fs::Permissions::from_mode(received.mode & 0o777)).await?;
+        file.sync_all().await?;
+        std::fs::rename(&temp, &target).with_context(|| format!("cannot replace {}", target.display()))?;
+        Ok::<_, anyhow::Error>(received)
+    }
+    .await;
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
-    let _ = socket.close(None).await;
-    let (size, sha256) = result?;
-    eprintln!("Pulled {id}:{remote} to {} ({size} bytes, SHA-256 {sha256}).", target.display());
+    let received = result?;
+    eprintln!("Pulled {id}:{remote} to {} ({} bytes, SHA-256 {}).", target.display(), received.size, received.sha256);
     Ok(())
-}
-
-async fn receive_file(socket: &mut Socket, temp: &Path, target: &Path) -> anyhow::Result<(u64, String)> {
-    let mut file =
-        tokio::fs::File::create_new(temp).await.with_context(|| format!("cannot create {}", temp.display()))?;
-    let mut hasher = Sha256::new();
-    let mut size = 0u64;
-    loop {
-        match socket.next().await {
-            Some(Ok(Message::Binary(data))) => {
-                file.write_all(&data).await.with_context(|| format!("cannot write {}", temp.display()))?;
-                hasher.update(&data);
-                size += data.len() as u64;
-            }
-            Some(Ok(Message::Text(text))) => match serde_json::from_str::<StreamEvent>(&text)? {
-                StreamEvent::Done { size: sent, sha256, mode, .. } => {
-                    let ours = digest::hex(&hasher.finalize());
-                    if sent != size || sha256 != ours {
-                        bail!("received {size} bytes with SHA-256 {ours}; the box sent {sent} bytes with {sha256}");
-                    }
-                    file.set_permissions(std::fs::Permissions::from_mode(mode & 0o777)).await?;
-                    file.sync_all().await?;
-                    drop(file);
-                    std::fs::rename(temp, target).with_context(|| format!("cannot replace {}", target.display()))?;
-                    return Ok((size, ours));
-                }
-                StreamEvent::Error { message } => bail!("{message}"),
-                _ => {}
-            },
-            Some(Ok(Message::Close(_))) | None => bail!("the node closed the connection before the file was complete"),
-            Some(Err(e)) => return Err(e).context("connection to the node failed"),
-            Some(Ok(_)) => {}
-        }
-    }
 }
 
 /// The first text event from the node.
