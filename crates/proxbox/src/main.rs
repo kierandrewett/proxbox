@@ -2,6 +2,7 @@
 
 mod cli;
 mod digest;
+mod firewall;
 mod init;
 mod paths;
 mod remote;
@@ -40,6 +41,15 @@ enum Command {
         /// Box ID or name.
         id: String,
     },
+    /// Delete every box of your token.
+    Sweep {
+        /// Do not ask first.
+        #[arg(long, short)]
+        yes: bool,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run a command in a box; exits with the command's exit code.
     Exec(remote::ExecArgs),
     /// Copy a local file into a box.
@@ -77,6 +87,7 @@ async fn main() -> ExitCode {
         Command::Create(create) => cli::create(context, create).await,
         Command::List { json } => cli::list(context, json).await,
         Command::Delete { id } => cli::delete(context, &id).await,
+        Command::Sweep { yes, json } => cli::sweep(context, yes, json).await,
         Command::Exec(exec) => {
             // The command's own exit code; 255 when proxbox itself failed,
             // as ssh does, so the two stay apart.

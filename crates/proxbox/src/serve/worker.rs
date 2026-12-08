@@ -8,27 +8,40 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use proxbox_api::meta::{self, BoxMeta};
 use proxbox_api::pve::{Pve, Resource, segment};
-use proxbox_api::types::{BoxInfo, CreateRequest, ExecRequest, POOL, PullRequest, PushRequest, TAG};
+use proxbox_api::types::{BoxInfo, CreateRequest, ExecRequest, FIREWALL_GROUP, POOL, PullRequest, PushRequest, TAG};
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
 
 use super::attach;
 use super::boxfs::{self, BoxRoot, Transferred};
 use super::fdpass::{self, FdInbox};
 use super::ipc::{ErrorKind, WorkerError, WorkerOp, WorkerReply, err};
+use super::lease::{Activity, Seen};
 use crate::settings::Settings;
+use crate::{firewall, paths};
+
+/// How often the reaper looks for boxes whose lease ended.
+const REAP_EVERY: Duration = Duration::from_secs(30);
+
+/// A lease is written back to the box only when it moves by at least this
+/// many seconds, so a busy box causes at most one config write a minute.
+const LEASE_WRITE_SECS: i64 = 60;
 
 pub struct Worker {
     pve: Pve,
     node: String,
     settings: Settings,
     /// One lock per image, so two creates never pull the same image at once.
-    image_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    image_locks: KeyedLocks,
+    /// One lock per owner, so two creates cannot both pass the quota check.
+    owner_locks: KeyedLocks,
     /// Descriptors the front passed for streaming requests.
     fds: Arc<FdInbox>,
     /// Running execs by request ID, to stop them on `Cancel`.
     execs: std::sync::Mutex<HashMap<u64, oneshot::Sender<()>>>,
+    /// Recent use of boxes on this node, for the reaper.
+    activity: Arc<Activity>,
 }
 
 /// A create request after validation, with defaults filled in.
@@ -38,9 +51,36 @@ struct Plan {
     ttl_secs: u64,
 }
 
+/// One container in the pool that a given token owns, tagged or not.
+struct Owned {
+    resource: Resource,
+    meta: BoxMeta,
+    memory_mb: u64,
+}
+
+/// One async lock per key, made on first use.
+#[derive(Default)]
+struct KeyedLocks(Mutex<HashMap<String, Arc<Mutex<()>>>>);
+
+impl KeyedLocks {
+    async fn lock(&self, key: &str) -> OwnedMutexGuard<()> {
+        let lock = self.0.lock().await.entry(key.to_owned()).or_default().clone();
+        lock.lock_owned().await
+    }
+}
+
 impl Worker {
     pub fn new(pve: Pve, node: String, settings: Settings, fds: Arc<FdInbox>) -> Self {
-        Self { pve, node, settings, image_locks: Mutex::default(), fds, execs: std::sync::Mutex::default() }
+        Self {
+            pve,
+            node,
+            settings,
+            image_locks: KeyedLocks::default(),
+            owner_locks: KeyedLocks::default(),
+            fds,
+            execs: std::sync::Mutex::default(),
+            activity: Arc::default(),
+        }
     }
 
     pub async fn handle(&self, id: u64, op: WorkerOp) -> Result<WorkerReply, WorkerError> {
@@ -69,7 +109,11 @@ impl Worker {
         let (stop, cancel) = oneshot::channel();
         self.execs.lock().unwrap_or_else(|e| e.into_inner()).insert(id, stop);
         eprintln!("[exec] VMID {vmid} as {}: {}", user.name, request.argv.first().map_or("", String::as_str));
+        let hold = self.activity.hold(vmid);
+        self.renew(vmid).await;
         let result = attach::run(vmid, &user, request, stdio, cancel).await;
+        drop(hold);
+        self.renew(vmid).await;
         self.execs.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         result
     }
@@ -81,8 +125,13 @@ impl Worker {
             return Err(err(ErrorKind::Invalid, "sha256 must be 64 hex digits".to_owned()));
         }
         let root = self.open_box(vmid).await?;
+        let hold = self.activity.hold(vmid);
+        self.renew(vmid).await;
         let PushRequest { path, name, mode, size, sha256 } = request;
-        let done = root.push(path, name, mode, size, sha256.to_ascii_lowercase(), data).await?;
+        let done = root.push(path, name, mode, size, sha256.to_ascii_lowercase(), data).await;
+        drop(hold);
+        self.renew(vmid).await;
+        let done = done?;
         eprintln!("[push] VMID {vmid}: {} ({} bytes)", done.path, done.size);
         Ok(done)
     }
@@ -91,9 +140,88 @@ impl Worker {
         let data = self.data_socket(id).await?;
         boxfs::check_box_path(&request.path)?;
         let root = self.open_box(vmid).await?;
-        let done = root.pull(request.path, data).await?;
+        let hold = self.activity.hold(vmid);
+        self.renew(vmid).await;
+        let done = root.pull(request.path, data).await;
+        drop(hold);
+        self.renew(vmid).await;
+        let done = done?;
         eprintln!("[pull] VMID {vmid}: {} ({} bytes)", done.path, done.size);
         Ok(done)
+    }
+
+    /// Moves the lease of box `vmid` on this node to a full lease from now.
+    /// A failed write is logged, not returned: the call that used the box
+    /// must not fail because of it, and the reaper also sees the use in
+    /// `activity`.
+    async fn renew(&self, vmid: u32) {
+        if let Err(e) = self.write_lease(vmid).await {
+            eprintln!("[lease] VMID {vmid}: cannot renew the lease: {}", e.message);
+        }
+    }
+
+    async fn write_lease(&self, vmid: u32) -> Result<(), WorkerError> {
+        let config = self.pve.lxc_config(&self.node, vmid).await?;
+        let Some(mut m) = meta_of(&config) else { return Ok(()) };
+        let ttl = m.ttl();
+        let until = unix_now().saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX / 2));
+        if m.keep || until - m.lease_until < LEASE_WRITE_SECS {
+            return Ok(());
+        }
+        m.lease_until = until;
+        m.ttl_secs = ttl;
+        let description = config.get("description").and_then(Value::as_str).unwrap_or_default();
+        let mut form = vec![("description", m.replace_in(description))];
+        // The digest makes Proxmox refuse the write if the config changed
+        // since it was read, rather than overwrite that change.
+        if let Some(digest) = config.get("digest").and_then(Value::as_str) {
+            form.push(("digest", digest.to_owned()));
+        }
+        let _: Value = self.pve.put(&format!("/nodes/{}/lxc/{vmid}/config", segment(&self.node)), &form).await?;
+        Ok(())
+    }
+
+    /// Deletes this node's boxes whose lease ended, every `REAP_EVERY`.
+    pub async fn reap_forever(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(REAP_EVERY).await;
+            if let Err(e) = self.reap().await {
+                eprintln!("[reaper] {}", e.message);
+            }
+        }
+    }
+
+    /// Only containers in the proxbox pool, with the proxbox tag and valid
+    /// metadata, on this node, are candidates.
+    async fn reap(&self) -> Result<(), WorkerError> {
+        for resource in self.pve.guests().await?.into_iter().filter(Resource::is_box) {
+            let (Some(node), Some(vmid)) = (&resource.node, resource.vmid) else { continue };
+            if *node != self.node {
+                continue;
+            }
+            let config = match self.pve.lxc_config(node, vmid).await {
+                Ok(config) => config,
+                Err(e) => {
+                    eprintln!("[reaper] VMID {vmid}: cannot read the config: {e}");
+                    continue;
+                }
+            };
+            let Some(m) = meta_of(&config) else { continue };
+            let last_used = match self.activity.seen(vmid) {
+                Seen::Busy => continue,
+                Seen::IdleSince(t) => Some(t),
+                Seen::Never => None,
+            };
+            if m.keep || unix_now() < m.lease_end(last_used) {
+                continue;
+            }
+            eprintln!("[reaper] box {} (VMID {vmid}, owner {}) is past its idle lease; deleting", m.id, m.owner);
+            match self.destroy(node, vmid).await {
+                Ok(()) => self.activity.forget(vmid),
+                Err(e) => eprintln!("[reaper] cannot delete VMID {vmid}: {}", e.message),
+            }
+        }
+        Ok(())
     }
 
     /// The socket a push or pull request carried, in blocking mode for the
@@ -138,13 +266,29 @@ impl Worker {
                 format!("this node is {}; send requests for node {node} to that node", self.node),
             ));
         }
-
-        // A retry of a request that already made a box continues with that box.
-        if let Some(existing) = self.find_request(owner, &request.request_id).await? {
-            return self.finish_existing(existing).await;
+        // Box rules apply only while the datacenter firewall is on; a box
+        // made while it is off would reach the nodes and other boxes.
+        let cluster_fw = std::fs::read_to_string(paths::CLUSTER_FIREWALL).unwrap_or_default();
+        if !firewall::datacenter_enabled(&cluster_fw) {
+            return Err(err(
+                ErrorKind::Failed,
+                "the datacenter firewall is off, so a box would not be isolated; \
+                 an administrator must turn it on (proxbox init --enable-firewall)",
+            ));
         }
-
         let template = self.ensure_image(&plan.image).await?;
+
+        // The owner lock covers the request check, the quota check and the
+        // container create, so two requests cannot both see room for one box.
+        let owner_lock = self.owner_locks.lock(owner).await;
+        let mut owned = self.owned_by(owner).await?;
+        // A retry of a request that already made a box continues with that box.
+        if let Some(i) = owned.iter().position(|o| o.meta.request_id == request.request_id) {
+            drop(owner_lock);
+            return self.finish_existing(owned.swap_remove(i).resource).await;
+        }
+        self.check_quota(owner, &owned, request)?;
+
         let vmid = self.pve.next_id().await?;
         let id = meta::new_id();
         let now = unix_now();
@@ -157,6 +301,7 @@ impl Worker {
             created: now,
             lease_until: now + i64::try_from(plan.ttl_secs).unwrap_or(i64::MAX / 2),
             keep: request.keep,
+            ttl_secs: plan.ttl_secs,
         };
         let hostname = plan.hostname.unwrap_or_else(|| format!("box-{id}"));
         let settings = &self.settings;
@@ -168,7 +313,7 @@ impl Worker {
             ("memory", (request.mem_gb * 1024).to_string()),
             ("swap", "0".into()),
             ("rootfs", format!("{}:{}", settings.rootfs_storage, request.disk_gb)),
-            ("net0", format!("name=eth0,bridge={},ip=dhcp", settings.vnet)),
+            ("net0", format!("name=eth0,bridge={},ip=dhcp,firewall=1", settings.vnet)),
             ("unprivileged", "1".into()),
             ("features", "nesting=1".into()),
             ("pool", POOL.into()),
@@ -179,8 +324,10 @@ impl Worker {
         ];
         eprintln!("[create] box {id} as VMID {vmid} for {owner}");
         let upid: String = self.pve.post(&format!("/nodes/{}/lxc", segment(&self.node)), &form).await?;
-        self.pve.wait_task(&self.node, &upid, Duration::from_secs(600)).await?;
-        if let Err(e) = self.tag_and_start(&self.node, vmid, false, false).await {
+        let created = self.pve.wait_task(&self.node, &upid, Duration::from_secs(600)).await;
+        drop(owner_lock);
+        created?;
+        if let Err(e) = self.finish_setup(&self.node, vmid, false, false).await {
             eprintln!("[create] box {id} did not start; removing VMID {vmid}: {}", e.message);
             if let Err(cleanup) = self.destroy(&self.node, vmid).await {
                 eprintln!("[create] cannot remove VMID {vmid}: {}", cleanup.message);
@@ -188,6 +335,31 @@ impl Worker {
             return Err(e);
         }
         self.box_info(vmid).await
+    }
+
+    /// Refuses a create that would take `owner` past the box count or total
+    /// memory limit.
+    fn check_quota(&self, owner: &str, owned: &[Owned], request: &CreateRequest) -> Result<(), WorkerError> {
+        let s = &self.settings;
+        let count = u32::try_from(owned.len()).unwrap_or(u32::MAX);
+        if count >= s.max_boxes_per_token {
+            return Err(err(
+                ErrorKind::Quota,
+                format!("{owner} has {count} boxes; the limit is {}. Delete one first", s.max_boxes_per_token),
+            ));
+        }
+        let used_gb = owned.iter().map(|o| o.memory_mb).sum::<u64>().div_ceil(1024);
+        let limit = u64::from(s.max_mem_gb_per_token);
+        if used_gb + u64::from(request.mem_gb) > limit {
+            return Err(err(
+                ErrorKind::Quota,
+                format!(
+                    "{owner} has {used_gb} GB of memory in boxes; {} GB more would pass the limit of {limit} GB",
+                    request.mem_gb
+                ),
+            ));
+        }
+        Ok(())
     }
 
     fn validate(&self, request: &CreateRequest) -> Result<Plan, WorkerError> {
@@ -226,43 +398,67 @@ impl Worker {
         Ok(Plan { image, hostname: request.name.clone(), ttl_secs })
     }
 
-    /// The box an earlier request with this ID made, if any. Looks at every
-    /// container in the pool, tagged or not: a create may have stopped
-    /// before tagging.
-    async fn find_request(&self, owner: &str, request_id: &str) -> Result<Option<Resource>, WorkerError> {
+    /// Every container in the pool that `owner` made, tagged or not: a
+    /// create may have stopped before tagging, and it still counts.
+    async fn owned_by(&self, owner: &str) -> Result<Vec<Owned>, WorkerError> {
+        let mut owned = Vec::new();
         for resource in self.pve.guests().await?.into_iter().filter(Resource::in_pool) {
             let (Some(node), Some(vmid)) = (&resource.node, resource.vmid) else { continue };
             let config = self.pve.lxc_config(node, vmid).await?;
-            if let Some(m) = meta_of(&config)
-                && m.owner == owner
-                && m.request_id == request_id
+            if let Some(meta) = meta_of(&config)
+                && meta.owner == owner
             {
-                return Ok(Some(resource));
+                let memory_mb = config.get("memory").and_then(Value::as_u64).unwrap_or(0);
+                owned.push(Owned { resource, meta, memory_mb });
             }
         }
-        Ok(None)
+        Ok(owned)
     }
 
     async fn finish_existing(&self, resource: Resource) -> Result<BoxInfo, WorkerError> {
         let vmid = resource.vmid.unwrap_or_default();
         let node = resource.node.clone().unwrap_or_else(|| self.node.clone());
         let running = self.pve.lxc_status(&node, vmid).await? == "running";
-        self.tag_and_start(&node, vmid, resource.is_box(), running).await?;
+        self.finish_setup(&node, vmid, resource.is_box(), running).await?;
         self.box_info(vmid).await
     }
 
-    /// Tags a box and starts it. Proxmox checks tag changes against the
-    /// container itself, not the pool given at create time, so the tag can
-    /// only be set once the container is in the pool, where the service's
-    /// pool permissions reach it.
-    async fn tag_and_start(&self, node: &str, vmid: u32, tagged: bool, running: bool) -> Result<(), WorkerError> {
+    /// Tags a box, gives it the firewall group, and starts it. Proxmox
+    /// checks tag changes against the container itself, not the pool given
+    /// at create time, so the tag can only be set once the container is in
+    /// the pool, where the service's pool permissions reach it.
+    async fn finish_setup(&self, node: &str, vmid: u32, tagged: bool, running: bool) -> Result<(), WorkerError> {
         let base = format!("/nodes/{}/lxc/{vmid}", segment(node));
         if !tagged {
             let _: Value = self.pve.put(&format!("{base}/config"), &[("tags", TAG.into())]).await?;
         }
+        self.isolate(&base).await?;
         if !running {
             let upid: String = self.pve.post(&format!("{base}/status/start"), &[]).await?;
             self.pve.wait_task(node, &upid, Duration::from_secs(120)).await?;
+        }
+        Ok(())
+    }
+
+    /// Turns on the container's firewall: nothing comes in, and only what
+    /// the `proxbox` group allows goes out. Safe to repeat.
+    async fn isolate(&self, base: &str) -> Result<(), WorkerError> {
+        let options = [
+            ("enable", "1".to_owned()),
+            ("policy_in", "DROP".into()),
+            ("policy_out", "DROP".into()),
+            ("dhcp", "1".into()),
+            ("macfilter", "1".into()),
+        ];
+        let _: Value = self.pve.put(&format!("{base}/firewall/options"), &options).await?;
+        let rules: Vec<Value> = self.pve.get(&format!("{base}/firewall/rules"), &[]).await?;
+        let has_group = rules.iter().any(|r| {
+            r.get("type").and_then(Value::as_str) == Some("group")
+                && r.get("action").and_then(Value::as_str) == Some(FIREWALL_GROUP)
+        });
+        if !has_group {
+            let rule = [("type", "group".to_owned()), ("action", FIREWALL_GROUP.into()), ("enable", "1".into())];
+            let _: Value = self.pve.post(&format!("{base}/firewall/rules"), &rule).await?;
         }
         Ok(())
     }
@@ -272,8 +468,7 @@ impl Worker {
         let storage = &self.settings.image_storage;
         let file = template_file(image);
         let volid = format!("{storage}:vztmpl/{file}.tar");
-        let lock = self.image_locks.lock().await.entry(file.clone()).or_default().clone();
-        let _held = lock.lock().await;
+        let _held = self.image_locks.lock(&file).await;
 
         #[derive(Deserialize)]
         struct Content {
@@ -294,6 +489,7 @@ impl Worker {
     async fn delete(&self, vmid: u32) -> Result<(), WorkerError> {
         self.local_box(vmid).await?;
         self.destroy(&self.node, vmid).await?;
+        self.activity.forget(vmid);
         eprintln!("[delete] VMID {vmid}");
         Ok(())
     }

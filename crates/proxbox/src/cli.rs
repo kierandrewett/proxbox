@@ -1,5 +1,5 @@
-//! The client commands: `login`, `create`, `list`, `delete`. `exec`, `push`
-//! and `pull` are in `remote`.
+//! The client commands: `login`, `create`, `list`, `delete`, `sweep`.
+//! `exec`, `push` and `pull` are in `remote`.
 //!
 //! Data goes to stdout (box IDs, tables, JSON); progress and messages go to
 //! stderr, so scripts can capture output cleanly.
@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use proxbox_api::tls;
-use proxbox_api::types::{BoxInfo, CreateRequest, DEFAULT_PORT, ErrorBody, WhoAmI};
+use proxbox_api::types::{BoxInfo, CreateRequest, DEFAULT_PORT, ErrorBody, SweepResult, WhoAmI};
 use reqwest::{Method, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -318,6 +318,40 @@ pub async fn delete(context: Option<&str>, key: &str) -> anyhow::Result<()> {
     let path = format!("/api/v1/boxes/{}", proxbox_api::pve::segment(key));
     api.send::<serde_json::Value>(Method::DELETE, &path, None::<&()>).await?;
     eprintln!("Deleted {key}.");
+    Ok(())
+}
+
+/// Deletes every box of the current token. Asks first when run at a
+/// terminal, unless `yes`.
+pub async fn sweep(context: Option<&str>, yes: bool, json: bool) -> anyhow::Result<()> {
+    let api = Api::new(&resolve_context(context)?)?;
+    if !yes && std::io::stdin().is_terminal() {
+        let boxes: Vec<BoxInfo> = api.get("/api/v1/boxes").await?;
+        if boxes.is_empty() {
+            eprintln!("No boxes.");
+            return Ok(());
+        }
+        let names: Vec<String> = boxes.iter().map(|b| format!("{} ({})", b.id, b.name)).collect();
+        eprintln!("This deletes {} boxes: {}", boxes.len(), names.join(", "));
+        if !confirm("Delete them?")? {
+            bail!("nothing deleted");
+        }
+    }
+    let result: SweepResult = api.send(Method::POST, "/api/v1/sweep", None::<&()>).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        for id in &result.deleted {
+            println!("{id}");
+        }
+        for failure in &result.failed {
+            eprintln!("cannot delete {}: {}", failure.id, failure.error);
+        }
+        eprintln!("Deleted {} boxes.", result.deleted.len());
+    }
+    if !result.failed.is_empty() {
+        bail!("{} boxes were not deleted", result.failed.len());
+    }
     Ok(())
 }
 

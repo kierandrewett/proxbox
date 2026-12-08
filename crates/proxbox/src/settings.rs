@@ -25,6 +25,10 @@ pub struct Settings {
     pub max_cpu: u32,
     pub max_mem_gb: u32,
     pub max_disk_gb: u32,
+    /// Most boxes one API token may have at once.
+    pub max_boxes_per_token: u32,
+    /// Most memory, in GB, all of one API token's boxes may have together.
+    pub max_mem_gb_per_token: u32,
 }
 
 impl Default for Settings {
@@ -40,6 +44,8 @@ impl Default for Settings {
             max_cpu: 16,
             max_mem_gb: 64,
             max_disk_gb: 200,
+            max_boxes_per_token: 10,
+            max_mem_gb_per_token: 64,
         }
     }
 }

@@ -10,11 +10,11 @@ use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use axum_server::tls_rustls::RustlsConfig;
 use proxbox_api::pve::{Pve, Resource};
-use proxbox_api::types::{API_VERSION, BoxInfo, CreateRequest, ErrorBody, POOL, WhoAmI};
+use proxbox_api::types::{API_VERSION, BoxInfo, CreateRequest, ErrorBody, POOL, SweepFailure, SweepResult, WhoAmI};
 use serde_json::json;
 
 use super::fdpass::FdSender;
@@ -66,6 +66,7 @@ pub async fn run() -> anyhow::Result<()> {
         .route("/api/v1/whoami", get(whoami))
         .route("/api/v1/boxes", get(list).post(create))
         .route("/api/v1/boxes/{key}", axum::routing::delete(delete))
+        .route("/api/v1/sweep", post(sweep))
         .route("/api/v1/boxes/{key}/exec", get(exec))
         .route("/api/v1/boxes/{key}/push", get(push))
         .route("/api/v1/boxes/{key}/pull", get(pull))
@@ -96,6 +97,7 @@ impl From<ipc::WorkerError> for ApiError {
         let status = match e.kind {
             ErrorKind::Invalid => StatusCode::BAD_REQUEST,
             ErrorKind::NotFound => StatusCode::NOT_FOUND,
+            ErrorKind::Quota => StatusCode::FORBIDDEN,
             ErrorKind::Failed => StatusCode::INTERNAL_SERVER_ERROR,
         };
         Self(status, e.message)
@@ -226,6 +228,38 @@ async fn delete(
     let target = owned_box(&caller, &key).await?;
     state.worker.call(WorkerOp::Delete { vmid: target.vmid }).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Deletes every box the caller owns, and nothing else.
+async fn sweep(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<SweepResult>, ApiError> {
+    let caller = authenticate(&state, &headers).await?;
+    caller.require_user_role()?;
+    let boxes = owned_boxes(&caller).await?;
+    eprintln!("[sweep] {} asked to delete {} boxes", caller.token_id, boxes.len());
+    let deletes = boxes.into_iter().map(|target| {
+        let worker = state.worker.clone();
+        let here = state.node.clone();
+        async move {
+            if target.node != here {
+                return Err(SweepFailure {
+                    id: target.id,
+                    error: format!("on node {}; run sweep against that node", target.node),
+                });
+            }
+            match worker.call(WorkerOp::Delete { vmid: target.vmid }).await {
+                Ok(_) => Ok(target.id),
+                Err(e) => Err(SweepFailure { id: target.id, error: e.message }),
+            }
+        }
+    });
+    let mut result = SweepResult::default();
+    for outcome in futures_util::future::join_all(deletes).await {
+        match outcome {
+            Ok(id) => result.deleted.push(id),
+            Err(failure) => result.failed.push(failure),
+        }
+    }
+    Ok(Json(result))
 }
 
 /// The caller's box named `key` (ID or name).

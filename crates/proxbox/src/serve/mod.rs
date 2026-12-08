@@ -11,6 +11,7 @@ mod boxfs;
 mod fdpass;
 pub mod front;
 pub mod ipc;
+mod lease;
 mod stream;
 pub mod worker;
 
@@ -48,6 +49,11 @@ pub async fn run() -> anyhow::Result<()> {
     let node = node_name()?;
     let token = wait_for_token().await?;
     let settings = Settings::load()?;
+    if !crate::init::ip_forwarding() {
+        eprintln!(
+            "[serve] IPv4 forwarding is off on this node, so its boxes have no internet; set net.ipv4.ip_forward=1"
+        );
+    }
 
     let (cert_path, key_path) = if Path::new(paths::PVEPROXY_CERT).exists() {
         (paths::PVEPROXY_CERT, paths::PVEPROXY_KEY)
@@ -73,6 +79,7 @@ pub async fn run() -> anyhow::Result<()> {
             eprintln!("[worker] {e:#}");
         }
     });
+    tokio::spawn(worker.clone().reap_forever());
 
     let init = FrontInit { node: node.clone(), settings, tls_cert_pem, tls_key_pem, pve_fingerprint };
     ipc::write_line(&mut writer, &init).await?;

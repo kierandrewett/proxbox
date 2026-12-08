@@ -9,9 +9,10 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use proxbox_api::types::POOL;
+use proxbox_api::types::{FIREWALL_GROUP, HOST_FIREWALL_GROUP, POOL};
 use serde_json::Value;
 
+use crate::firewall::{self, Rule};
 use crate::paths;
 use crate::settings::Settings;
 
@@ -38,6 +39,11 @@ pub struct InitArgs {
     /// DNS server that DHCP gives to boxes.
     #[arg(long, default_value = "1.1.1.1")]
     dns: Ipv4Addr,
+    /// Turn the datacenter firewall on if it is off. Box isolation needs it.
+    /// If no incoming policy is set, init sets ACCEPT, so traffic to the
+    /// nodes is filtered as it was before.
+    #[arg(long)]
+    enable_firewall: bool,
 }
 
 pub fn run(args: &InitArgs) -> anyhow::Result<()> {
@@ -59,7 +65,7 @@ pub fn run(args: &InitArgs) -> anyhow::Result<()> {
     ensure_role(SERVICE_ROLE, SERVICE_PRIVILEGES)?;
     ensure_service_user()?;
     ensure_service_token()?;
-    let network_changed = ensure_network(&settings, &net, args.dns)?;
+    let network = ensure_network(&settings, &net, args.dns)?;
     let mut acl_paths = vec![
         format!("/pool/{POOL}"),
         format!("/storage/{}", settings.rootfs_storage),
@@ -72,9 +78,10 @@ pub fn run(args: &InitArgs) -> anyhow::Result<()> {
         pvesh(&["set", "/access/acl", "--path", path, "--roles", SERVICE_ROLE, "--users", SERVICE_USER_ID])?;
     }
     step(&format!("service permissions on {}", acl_paths.join(", ")));
-    if network_changed {
+    if network.changed {
         apply_sdn()?;
     }
+    ensure_firewall(&network, args.enable_firewall)?;
 
     std::fs::create_dir_all(paths::CLUSTER_DIR).with_context(|| format!("cannot create {}", paths::CLUSTER_DIR))?;
     std::fs::write(paths::CLUSTER_CONFIG, settings.to_toml())
@@ -111,7 +118,20 @@ fn check_prerequisites() -> anyhow::Result<()> {
     if !interfaces.lines().any(|l| l.trim_start().starts_with("source /etc/network/interfaces.d/")) {
         bail!("/etc/network/interfaces must contain `source /etc/network/interfaces.d/*` for Proxmox SDN");
     }
+    // SDN turns forwarding on for the box bridge only; NAT to the outside
+    // also needs it globally (checked on Proxmox VE 9.3).
+    if !ip_forwarding() {
+        bail!(
+            "IPv4 forwarding is off, so boxes would have no internet; on every node run: \
+             echo net.ipv4.ip_forward=1 > /etc/sysctl.d/90-proxbox.conf && sysctl --system"
+        );
+    }
     Ok(())
+}
+
+/// True when the kernel forwards IPv4 between interfaces.
+pub fn ip_forwarding() -> bool {
+    std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward").is_ok_and(|v| v.trim() == "1")
 }
 
 /// Runs `pvesh` with JSON output.
@@ -194,9 +214,16 @@ fn ensure_service_token() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Creates the SDN zone, VNet and subnet if missing. Returns true when
-/// anything changed and the SDN config needs applying.
-fn ensure_network(settings: &Settings, net: &Subnet, dns: Ipv4Addr) -> anyhow::Result<bool> {
+/// The box network as it is after `ensure_network`.
+struct Network {
+    /// True when anything changed and the SDN config needs applying.
+    changed: bool,
+    cidr: String,
+    dns: String,
+}
+
+/// Creates the SDN zone, VNet and subnet if missing.
+fn ensure_network(settings: &Settings, net: &Subnet, dns: Ipv4Addr) -> anyhow::Result<Network> {
     refuse_foreign_pending_sdn(settings)?;
     let mut changed = false;
     if !has_entry(&pvesh(&["get", "/cluster/sdn/zones"])?, "zone", &settings.zone) {
@@ -222,11 +249,13 @@ fn ensure_network(settings: &Settings, net: &Subnet, dns: Ipv4Addr) -> anyhow::R
     step(&format!("SDN VNet {}", settings.vnet));
     let subnets_path = format!("/cluster/sdn/vnets/{}/subnets", settings.vnet);
     let subnets = pvesh(&["get", &subnets_path])?;
-    let existing: Vec<String> = subnets
-        .as_array()
-        .map(|items| items.iter().filter_map(|s| s.get("cidr").and_then(Value::as_str).map(str::to_owned)).collect())
-        .unwrap_or_default();
-    if existing.is_empty() {
+    let existing: Vec<&Value> = subnets.as_array().map(|items| items.iter().collect()).unwrap_or_default();
+    let (cidr, dns) = if let Some(first) = existing.first() {
+        let field = |key: &str| first.get(key).and_then(Value::as_str).map(str::to_owned);
+        let cidr = field("cidr").context("the proxbox subnet has no CIDR")?;
+        step(&format!("SDN subnet {cidr} (kept)"));
+        (cidr, field("dhcp-dns-server").unwrap_or_else(|| dns.to_string()))
+    } else {
         let range = format!("start-address={},end-address={}", net.first_dhcp, net.last_dhcp);
         pvesh(&[
             "create",
@@ -246,12 +275,98 @@ fn ensure_network(settings: &Settings, net: &Subnet, dns: Ipv4Addr) -> anyhow::R
         ])?;
         changed = true;
         step(&format!("SDN subnet {} (gateway {}, DHCP {}-{})", net.cidr, net.gateway, net.first_dhcp, net.last_dhcp));
-    } else {
-        step(&format!("SDN subnet {} (kept)", existing.join(", ")));
-    }
+        (net.cidr.clone(), dns.to_string())
+    };
     // An earlier `init` may have created these and stopped before applying.
     let left_pending = pending_sdn(settings)?.iter().any(|p| p.ours);
-    Ok(changed || left_pending)
+    Ok(Network { changed: changed || left_pending, cidr, dns })
+}
+
+/// Creates the two security groups, references the host group from the
+/// datacenter rules, and checks that the datacenter firewall is on.
+fn ensure_firewall(network: &Network, enable: bool) -> anyhow::Result<()> {
+    ensure_group(FIREWALL_GROUP, "proxbox boxes: internet only", &firewall::box_rules(&network.dns))?;
+    ensure_group(HOST_FIREWALL_GROUP, "proxbox: boxes cannot reach the nodes", &firewall::host_rules(&network.cidr))?;
+
+    let rules = pvesh(&["get", "/cluster/firewall/rules"])?;
+    let referenced = rules.as_array().is_some_and(|items| {
+        items.iter().any(|r| {
+            r.get("type").and_then(Value::as_str) == Some("group")
+                && r.get("action").and_then(Value::as_str) == Some(HOST_FIREWALL_GROUP)
+        })
+    });
+    if !referenced {
+        // Proxmox puts a new rule first, so no datacenter rule an admin
+        // added earlier accepts the traffic before it.
+        pvesh(&[
+            "create",
+            "/cluster/firewall/rules",
+            "--type",
+            "group",
+            "--action",
+            HOST_FIREWALL_GROUP,
+            "--enable",
+            "1",
+            "--comment",
+            "proxbox: boxes cannot reach the nodes",
+        ])?;
+    }
+    step(&format!("datacenter firewall rule for group {HOST_FIREWALL_GROUP}"));
+
+    let options = pvesh(&["get", "/cluster/firewall/options"])?;
+    let on = options.get("enable").is_some_and(|e| e.as_u64() == Some(1) || e.as_str() == Some("1"));
+    if on {
+        step("datacenter firewall is on");
+        return Ok(());
+    }
+    if !enable {
+        bail!(
+            "the datacenter firewall is off, and boxes are isolated only while it is on. Turning it on \
+             changes the whole cluster: with no incoming policy set, Proxmox drops traffic to the nodes \
+             that no rule allows, and firewall rules other guests already have start to apply. Turn it \
+             on yourself under Datacenter > Firewall > Options, or run `proxbox init --enable-firewall`, \
+             which also sets the incoming policy to ACCEPT if none is set"
+        );
+    }
+    let mut set = vec!["set", "/cluster/firewall/options", "--enable", "1"];
+    let policy_set = options.get("policy_in").and_then(Value::as_str).is_some_and(|p| !p.is_empty());
+    if !policy_set {
+        set.extend(["--policy_in", "ACCEPT"]);
+    }
+    pvesh(&set)?;
+    step(if policy_set {
+        "datacenter firewall turned on"
+    } else {
+        "datacenter firewall turned on, incoming policy ACCEPT"
+    });
+    Ok(())
+}
+
+/// Creates a security group with exactly `rules`, replacing the rules of an
+/// existing group of that name when they differ.
+fn ensure_group(name: &str, comment: &str, rules: &[Rule]) -> anyhow::Result<()> {
+    if !has_entry(&pvesh(&["get", "/cluster/firewall/groups"])?, "group", name) {
+        pvesh(&["create", "/cluster/firewall/groups", "--group", name, "--comment", comment])?;
+    }
+    let path = format!("/cluster/firewall/groups/{name}");
+    let current = pvesh(&["get", &path])?;
+    if firewall::rules_match(&current, rules) {
+        step(&format!("firewall group {name} (kept)"));
+        return Ok(());
+    }
+    // Remove from the last position down, so positions do not shift.
+    for pos in (0..current.as_array().map_or(0, Vec::len)).rev() {
+        pvesh(&["delete", &format!("{path}/{pos}")])?;
+    }
+    for rule in rules.iter().rev() {
+        let args = rule.create_args(&path);
+        pvesh(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
+    }
+    if !firewall::rules_match(&pvesh(&["get", &path])?, rules) {
+        bail!("firewall group {name} does not hold the expected rules after writing them");
+    }
+    step(&format!("firewall group {name} ({} rules)", rules.len()));
+    Ok(())
 }
 
 /// One SDN object with changes that are not applied yet.

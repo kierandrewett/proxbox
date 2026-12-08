@@ -95,6 +95,8 @@ pub struct WorkerError {
 pub enum ErrorKind {
     Invalid,
     NotFound,
+    /// The caller reached a quota.
+    Quota,
     Failed,
 }
 

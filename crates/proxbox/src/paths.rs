@@ -26,6 +26,9 @@ pub const PVE_KEY: &str = "/etc/pve/local/pve-ssl.key";
 /// The local Proxmox API.
 pub const PVE_API: &str = "https://127.0.0.1:8006";
 
+/// Datacenter firewall config, shared by every cluster node.
+pub const CLUSTER_FIREWALL: &str = "/etc/pve/firewall/cluster.fw";
+
 /// System user that runs the network-facing half of `proxbox serve`.
 pub const SERVICE_USER: &str = "proxbox";
 

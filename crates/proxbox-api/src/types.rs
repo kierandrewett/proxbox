@@ -11,6 +11,13 @@ pub const POOL: &str = "proxbox";
 /// Proxmox tag that marks a container as a box.
 pub const TAG: &str = "proxbox";
 
+/// Datacenter firewall security group every box gets.
+pub const FIREWALL_GROUP: &str = "proxbox";
+
+/// Datacenter firewall security group, referenced from the datacenter
+/// rules, that stops boxes from reaching any address of a node.
+pub const HOST_FIREWALL_GROUP: &str = "proxbox-host";
+
 /// Default port of `proxbox serve`.
 pub const DEFAULT_PORT: u16 = 8009;
 
@@ -56,6 +63,21 @@ pub struct WhoAmI {
     pub version: String,
     /// True when the token holds the privileges that `create` needs.
     pub can_create: bool,
+}
+
+/// Body of `POST /api/v1/sweep`, which deletes every box of the caller.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SweepResult {
+    /// IDs of the boxes deleted.
+    pub deleted: Vec<String>,
+    /// Boxes that could not be deleted, with the reason.
+    pub failed: Vec<SweepFailure>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SweepFailure {
+    pub id: String,
+    pub error: String,
 }
 
 /// Body of every error response.
