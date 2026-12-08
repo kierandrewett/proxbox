@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # MCP checks shared by e2e/run.sh and e2e/cluster.sh; sourced, not run.
 # Needs WORK, LOG and check() from the sourcing script, python3 with venv
 # support, and internet access for `pip install mcp`.
