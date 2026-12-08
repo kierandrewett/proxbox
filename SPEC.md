@@ -3,7 +3,8 @@
 Status: phases 1 to 4 are released as 0.3.0 (install, `init`, `login`,
 `create`, `list`, `delete`, `exec`, `push`, `pull`, leases, reaper, `sweep`,
 quotas, firewall groups, forwarding between nodes, placement, quotas across a
-cluster). Phases 5 and 6 are not started.
+cluster). Phase 5 (MCP at `/mcp` and `proxbox mcp`) is implemented. Phase 6
+is not started.
 
 ## Objective
 
@@ -264,8 +265,20 @@ stateDiagram-v2
 ### Protocols
 
 - Client to node: HTTPS JSON; `exec`, `shell`, `push` and `pull` stream over
-  WebSocket. MCP over HTTP at `/mcp` on every node.
-- `proxbox mcp` runs the same tools over stdio for local MCP clients.
+  WebSocket.
+- MCP: tools `create_box`, `list_boxes`, `exec`, `push_file`, `pull_file`,
+  `delete_box` and `sweep_boxes`, built on the same client as the CLI.
+  `proxbox mcp` serves them over stdio with a saved context. Every node
+  serves them at `/mcp` over Streamable HTTP, stateless, so a gateway may
+  send any call to any node. The front checks the caller's token first; each
+  tool then calls the node's own API over loopback with that token, so the
+  tools have exactly the token's rights and reach boxes on every node through
+  normal forwarding. `exec` keeps 1 MiB of each output stream and counts the
+  rest; files move up to 16 MiB as text or base64.
+- `/mcp` keeps rmcp's `Host` check against DNS rebinding. It answers to the
+  node name, the addresses on the node's interfaces, the names `/etc/hosts`
+  gives those addresses, loopback, and `mcp_allowed_hosts` from the cluster
+  settings for gateways and proxies.
 - Node to node: the same API over mutual TLS.
 - One version field; additive changes only within a major version.
 
@@ -301,8 +314,8 @@ Licence: AGPL-3.0.
 Rust 2024 (1.88 or later). `tokio`, `axum`, `axum-server`, `reqwest`,
 `tokio-tungstenite`, `futures-util` for WebSocket streams, `rustls` with the
 `aws-lc-rs` provider, `clap`, `serde`, `nix` for namespaces and ptys. MCP via
-the official Rust SDK (`rmcp`), to be confirmed in phase 5. Packaging with
-`cargo-deb`.
+the official Rust SDK (`rmcp` 3.12) with `base64` for binary file content.
+Packaging with `cargo-deb`.
 Task runner: `just`.
 
 ## Commands
@@ -342,6 +355,11 @@ file over about 800 lines.
   placement, quotas across nodes, the forwarding check and a node
   certificate change. `e2e/test-node.sh` builds either setup from nested
   Proxmox VE nodes.
+- MCP end to end: both runs drive the tools with the official Python MCP SDK
+  (`e2e/mcp_client.py`, `mcp` 2.3.0 in a throwaway venv), over stdio and
+  over `/mcp`, as an agent would; the cluster run uses a box on node B
+  through node A. They also check that `/mcp` refuses a missing token and an
+  unknown host name.
 - Isolated tests only where a failure list was written first: worker request
   validation, description parsing, lease expiry.
 

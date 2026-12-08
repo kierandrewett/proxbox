@@ -16,8 +16,9 @@ image pulls and box state, so there is no separate server, database or agent
 inside the boxes.
 
 Status: early. Box create, list, delete, exec, push and pull work on one node
-or across a cluster, with idle reaping, `sweep`, quotas and firewall
-isolation. MCP and `shell` come next; see [SPEC.md](SPEC.md).
+or across a cluster, from the CLI or an MCP client, with idle reaping,
+`sweep`, quotas and firewall isolation. `shell` comes next; see
+[SPEC.md](SPEC.md).
 
 ---
 
@@ -73,7 +74,8 @@ set. `create` refuses to make a box while the firewall is off.
 Quotas and limits are in `/etc/pve/priv/proxbox/config.toml`; restart
 `proxbox.service` on each node after changing it. The defaults allow 10 boxes
 and 64 GB of memory per API token (`max_boxes_per_token`,
-`max_mem_gb_per_token`).
+`max_mem_gb_per_token`). `mcp_allowed_hosts` lists extra host names `/mcp`
+answers to, such as a gateway or reverse proxy name (see [MCP](#mcp)).
 
 ## Give a user access
 
@@ -136,6 +138,29 @@ trusts that exact certificate, or a certificate for the same host name that a
 public CA signed, so a node that renews an ACME certificate keeps working. In
 scripts, set `PROXBOX_URL`, `PROXBOX_TOKEN` and optionally
 `PROXBOX_FINGERPRINT` instead.
+
+## MCP
+
+AI agents use the same operations as MCP tools: `create_box`, `list_boxes`,
+`exec`, `push_file`, `pull_file`, `delete_box` and `sweep_boxes` (which needs
+`confirm: true`). `exec` returns the exit code with standard output and
+standard error, keeping the first 1 MiB of each; `push_file` and
+`pull_file` move files of up to 16 MiB as text or base64.
+
+Two ways in:
+
+- **stdio:** `proxbox mcp` serves the tools to a local MCP client, with the
+  current context from `proxbox login`.
+- **HTTP:** every node serves them at `https://NODE:8009/mcp` (Streamable
+  HTTP, stateless). Send the user's token on each request as
+  `Authorization: PVEAPIToken=USER@REALM!NAME=SECRET`; the tools can do
+  exactly what that token can do through the CLI. Any node reaches boxes on
+  every node.
+
+To stop DNS rebinding, `/mcp` answers only to the node's own names and
+addresses: its node name, the names `/etc/hosts` gives its addresses, and
+the addresses themselves. Add other names, such as a gateway's, to
+`mcp_allowed_hosts` in the settings.
 
 ## Build
 
