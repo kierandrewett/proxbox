@@ -17,3 +17,7 @@ deb:
 # Live end-to-end run against a Proxmox VE node; see the header of e2e/run.sh.
 e2e:
     e2e/run.sh
+
+# Live end-to-end run against a two-node cluster; see the header of e2e/cluster.sh.
+e2e-cluster:
+    e2e/cluster.sh

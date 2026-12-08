@@ -1,30 +1,53 @@
 #!/usr/bin/env bash
 # Boots a throwaway Proxmox VE 9 node under QEMU/KVM on a Debian host, for
-# e2e/run.sh. Nothing on the host changes outside TEST_NODE_DIR.
+# e2e/run.sh and e2e/cluster.sh. Nothing on the host changes outside
+# TEST_NODE_DIR.
 #
 # Usage:
 #   e2e/test-node.sh up        create, boot and install Proxmox VE (about 10 minutes)
 #   e2e/test-node.sh ssh ...   run a command on the node as root
+#   e2e/test-node.sh join      join this node to node 1's cluster, creating it
+#                              if needed (node 2 and up); runs `link` on both
+#   e2e/test-node.sh link      give this node its cluster link address
 #   e2e/test-node.sh down      stop the node and delete its disk
+#
+# TEST_NODE=N picks the node (default 1). Node N is named pveN, keeps its
+# files in TEST_NODE_DIR (node 1) or TEST_NODE_DIR-N, and gets the address
+# 192.168.77.1N on a link the nodes on this host share, for the cluster.
 #
 # Needs on the host: /dev/kvm, qemu-system-x86, qemu-utils, cloud-image-utils,
 # openssh-client, curl.
-# Host ports, bound to 127.0.0.1: 2222 ssh, 8006 Proxmox API, 8009 proxbox.
+# Host ports, bound to 127.0.0.1, for node N: ssh 2221+N, Proxmox API
+# 8006+100(N-1), proxbox 8009+100(N-1). Node 1: 2222, 8006, 8009.
 set -euo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-DIR="${TEST_NODE_DIR:-$HOME/.cache/proxbox-test-node}"
+N="${TEST_NODE:-1}"
+case "$N" in [1-9]) ;; *) echo "TEST_NODE must be 1 to 9" >&2; exit 2 ;; esac
+BASE="${TEST_NODE_DIR:-$HOME/.cache/proxbox-test-node}"
+DIR="$BASE"
+[ "$N" = 1 ] || DIR="$BASE-$N"
 IMAGE_URL="https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2"
 MEM="${TEST_NODE_MEM:-6144}"
 CPUS="${TEST_NODE_CPUS:-4}"
 DISK="${TEST_NODE_DISK:-30G}"
-NODE_NAME="pve1"
+NODE_NAME="pve$N"
 GUEST_IP="10.0.2.15"
+SSH_PORT=$((2221 + N))
+API_PORT=$((8006 + 100 * (N - 1)))
+PROXBOX_PORT=$((8009 + 100 * (N - 1)))
+# The cluster link: a QEMU multicast socket every node on this host joins.
+LINK_IP="192.168.77.1$N"
+LINK_MAC="52:54:00:77:00:1$N"
+FIRST_LINK_IP="192.168.77.11"
+# One root key for every node: joining a cluster replaces a node's
+# authorized_keys with the cluster's shared file, which has node 1's keys.
+KEY="$BASE/id_ed25519"
 
-log() { printf '[test-node] %s\n' "$*" >&2; }
+log() { printf '[test-node %s] %s\n' "$NODE_NAME" "$*" >&2; }
 
 node_ssh() {
-    ssh -p 2222 -i "$DIR/id_ed25519" -o BatchMode=yes -o StrictHostKeyChecking=no \
+    ssh -p "$SSH_PORT" -i "$KEY" -o BatchMode=yes -o StrictHostKeyChecking=no \
         -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5 root@127.0.0.1 "$@"
 }
 
@@ -38,11 +61,15 @@ wait_ssh() {
 }
 
 boot() {
+    local fwd="hostfwd=tcp:127.0.0.1:$SSH_PORT-:22,hostfwd=tcp:127.0.0.1:$API_PORT-:8006"
+    fwd="$fwd,hostfwd=tcp:127.0.0.1:$PROXBOX_PORT-:8009"
     qemu-system-x86_64 -enable-kvm -cpu host -smp "$CPUS" -m "$MEM" \
         -drive file="$DIR/disk.qcow2",if=virtio \
         -drive file="$DIR/seed.iso",if=virtio,format=raw \
-        -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:8006-:8006,hostfwd=tcp:127.0.0.1:8009-:8009 \
+        -netdev user,id=n0,"$fwd" \
         -device virtio-net-pci,netdev=n0 \
+        -netdev socket,id=n1,mcast=230.0.0.1:1234,localaddr=127.0.0.1 \
+        -device virtio-net-pci,netdev=n1,mac="$LINK_MAC" \
         -display none -serial file:"$DIR/console.log" -daemonize -pidfile "$DIR/qemu.pid"
 }
 
@@ -71,7 +98,8 @@ up() {
     [ -f "$DIR/base.qcow2" ] || curl -fsSL "$IMAGE_URL" -o "$DIR/base.qcow2"
     rm -f "$DIR/disk.qcow2"
     qemu-img create -q -f qcow2 -b "$DIR/base.qcow2" -F qcow2 "$DIR/disk.qcow2" "$DISK"
-    [ -f "$DIR/id_ed25519" ] || ssh-keygen -q -t ed25519 -N '' -f "$DIR/id_ed25519"
+    mkdir -p "$BASE"
+    [ -f "$KEY" ] || ssh-keygen -q -t ed25519 -N '' -f "$KEY"
     cat > "$DIR/user-data" <<EOF
 #cloud-config
 hostname: $NODE_NAME
@@ -81,7 +109,7 @@ ssh_pwauth: false
 users:
   - name: root
     ssh_authorized_keys:
-      - $(cat "$DIR/id_ed25519.pub")
+      - $(cat "$KEY.pub")
 EOF
     cloud-localds "$DIR/seed.iso" "$DIR/user-data"
     log "booting Debian 13"
@@ -140,7 +168,48 @@ EOF
     node_ssh "grep -q '^source /etc/network/interfaces.d/' /etc/network/interfaces \
         || printf '\nsource /etc/network/interfaces.d/*\n' >> /etc/network/interfaces"
     node_ssh 'pveversion; pvesm status'
-    log "ready: ssh with '$0 ssh', Proxmox API on https://127.0.0.1:8006"
+    log "ready: ssh with 'TEST_NODE=$N $0 ssh', Proxmox API on https://127.0.0.1:$API_PORT"
+}
+
+# Gives this node its address on the cluster link and maps its name to that
+# address: Proxmox takes a node's cluster address from its name. Proxmox
+# lists the link interface as `inet manual`; that stanza becomes static.
+link() {
+    node_ssh bash -s <<EOF
+set -euo pipefail
+ifname=\$(ip -o link | awk -F': ' '/$LINK_MAC/ {print \$2}')
+[ -n "\$ifname" ] || { echo "no interface with MAC $LINK_MAC" >&2; exit 1; }
+if ! grep -q "^iface \$ifname inet static" /etc/network/interfaces; then
+    sed -i "/^iface \$ifname inet manual\$/d" /etc/network/interfaces
+    printf '\nauto %s\niface %s inet static\n    address %s/24\n' "\$ifname" "\$ifname" $LINK_IP >> /etc/network/interfaces
+fi
+ifreload -a
+printf '127.0.0.1 localhost\n$LINK_IP $NODE_NAME.test.internal $NODE_NAME\n' > /etc/hosts
+systemctl restart pve-cluster
+pvecm updatecerts --force
+systemctl restart pveproxy
+if [ -f /etc/corosync/corosync.conf ]; then systemctl restart corosync; fi
+ip -br addr show "\$ifname"
+EOF
+}
+
+# Joins this node to the cluster of node 1, over the shared link, and creates
+# that cluster first if node 1 is not in one. Uses ssh between the nodes, as
+# `pvecm add --use_ssh` does: this node gets node 1's test key.
+join() {
+    if [ "$N" = 1 ]; then
+        log "node 1 holds the cluster; run join for node 2 and up"
+        exit 2
+    fi
+    TEST_NODE=1 "$0" link
+    link
+    node_ssh "ping -c 3 -W 2 $FIRST_LINK_IP >/dev/null" || { log "node 1 does not answer on the link"; exit 1; }
+    TEST_NODE=1 "$0" ssh "pvecm status >/dev/null 2>&1 || pvecm create proxbox-test --link0 $FIRST_LINK_IP"
+    node_ssh 'install -d -m 700 /root/.ssh && cat > /root/.ssh/id_ed25519 && chmod 600 /root/.ssh/id_ed25519' \
+        < "$KEY"
+    node_ssh "ssh-keyscan -H $FIRST_LINK_IP >> /root/.ssh/known_hosts 2>/dev/null
+        pvecm status >/dev/null 2>&1 || pvecm add $FIRST_LINK_IP --link0 $LINK_IP --use_ssh"
+    node_ssh 'pvecm nodes'
 }
 
 down() {
@@ -154,7 +223,9 @@ down() {
 
 case "${1:-}" in
     up) up ;;
+    join) join ;;
+    link) link ;;
     down) down ;;
     ssh) shift; node_ssh "$@" ;;
-    *) echo "usage: $0 up|ssh CMD...|down" >&2; exit 2 ;;
+    *) echo "usage: [TEST_NODE=N] $0 up|join|link|ssh CMD...|down" >&2; exit 2 ;;
 esac
