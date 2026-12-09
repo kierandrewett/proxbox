@@ -193,6 +193,30 @@ if [ -n "$ID" ]; then
         && [ "$(sha256sum "$WORK/back.bin" | cut -d' ' -f1)" = "$SUM" ] \
         && check "pull through node A matches the original" ok || check "pull through node A matches the original" fail
 
+    log "jobs, resize, snapshots and clone through node A, on node B"
+    JOB="$("$CLI" exec -d "$ID" sh -c 'echo far-job; exit 3' < /dev/null 2>>"$LOG")" || JOB=""
+    RC=0
+    "$CLI" logs -f "$ID" "$JOB" > "$WORK/job.out" 2>>"$LOG" || RC=$?
+    [ -n "$JOB" ] && [ "$RC" = 3 ] && grep -q far-job "$WORK/job.out" \
+        && check "a background job through node A runs on node B and logs -f follows it" ok \
+        || check "a background job through node A (rc $RC)" fail
+    "$CLI" resize "$ID" --cpu 2 >>"$LOG" 2>&1 && check "resize through node A" ok || check "resize through node A" fail
+    "$CLI" exec "$ID" -- sh -c 'echo before > /root/state' < /dev/null 2>>"$LOG" || true
+    "$CLI" snapshot create "$ID" s1 >>"$LOG" 2>&1 && check "snapshot create through node A" ok \
+        || check "snapshot create through node A" fail
+    "$CLI" exec "$ID" -- sh -c 'echo after > /root/state' < /dev/null 2>>"$LOG" || true
+    "$CLI" snapshot rollback "$ID" s1 >>"$LOG" 2>&1 || true
+    GOT="$("$CLI" exec "$ID" -- cat /root/state < /dev/null 2>>"$LOG")" || true
+    [ "$GOT" = before ] && check "rollback through node A" ok || check "rollback through node A (got $GOT)" fail
+    CLONE="$("$CLI" clone "$ID" --ttl 30m 2>>"$LOG")" || CLONE=""
+    GOT="$([ -n "$CLONE" ] && "$CLI" list --json 2>>"$LOG" \
+        | python3 -c 'import json,sys; print([b["node"] for b in json.load(sys.stdin) if b["id"]==sys.argv[1]][0])' "$CLONE")" || true
+    [ "$GOT" = "$NODE_B" ] && check "clone through node A lands on node B with the source" ok \
+        || check "clone through node A lands on node B (got '$GOT')" fail
+    [ -z "$CLONE" ] || "$CLI" delete "$CLONE" >>"$LOG" 2>&1 || true
+    "$CLI" snapshot delete "$ID" s1 >>"$LOG" 2>&1 && check "snapshot delete through node A" ok \
+        || check "snapshot delete through node A" fail
+
     log "a box on node B cannot reach node A over the cluster link"
     rc=0
     "$CLI" exec "$ID" -- timeout 4 bash -c "</dev/tcp/$LINK_A/8006" < /dev/null >/dev/null 2>>"$LOG" || rc=$?
