@@ -392,7 +392,9 @@ async fn finish(mut socket: WebSocket, event: StreamEvent) {
 
 fn transfer_event(result: Result<WorkerReply, WorkerError>) -> StreamEvent {
     match result {
-        Ok(WorkerReply::Transferred { path, size, sha256, mode }) => StreamEvent::Done { path, size, sha256, mode },
+        Ok(WorkerReply::Transferred { path, size, sha256, mode, file_size }) => {
+            StreamEvent::Done { path, size, sha256, mode, file_size }
+        }
         Ok(other) => error(&format!("unexpected worker reply {other:?}")),
         Err(e) => error(&e.message),
     }

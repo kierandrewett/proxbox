@@ -14,7 +14,9 @@ use futures_util::stream::SplitStream;
 use futures_util::{SinkExt, StreamExt};
 use nix::sys::termios::{self, SetArg, Termios};
 use proxbox_api::pve::segment;
-use proxbox_api::types::{ExecRequest, PullRequest, PushRequest, STDERR, STDOUT, StreamEvent, TTY_SINCE, Tty};
+use proxbox_api::types::{
+    Archive, ExecRequest, FILES_SINCE, PullRequest, PushRequest, STDERR, STDOUT, StreamEvent, TTY_SINCE, Tty,
+};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -34,12 +36,13 @@ pub struct Exit {
 }
 
 /// What `receive_file` got: checked against the size and SHA-256 the box
-/// sent.
+/// sent. `file_size` is the whole file's size for a range.
 #[derive(Debug, Clone)]
 pub struct Received {
     pub size: u64,
     pub sha256: String,
     pub mode: u32,
+    pub file_size: Option<u64>,
 }
 
 /// What the client sends a running command.
@@ -95,16 +98,24 @@ pub async fn run_exec(
     }
 }
 
-/// Sends `source` into box `id` as `request` describes it, and returns the
-/// path the box wrote, after the box's size and SHA-256 match the request.
-/// `progress` counts the bytes sent.
+/// What the box reports after a push: where the file is, and for a part
+/// of an upload, how large the file is so far.
+#[derive(Debug, Clone)]
+pub struct Sent {
+    pub path: String,
+    pub file_size: Option<u64>,
+}
+
+/// Sends `source` into box `id` as `request` describes it, after which the
+/// box's size and SHA-256 match the request. `progress` counts the bytes
+/// sent.
 pub async fn send_file(
     api: &Api,
     id: &str,
     request: &PushRequest,
     mut source: impl AsyncRead + Unpin,
     progress: Option<&Counter>,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<Sent> {
     let mut socket = api.websocket(&box_path(id, "push")).await?;
     socket.send(json(request)?).await?;
     let (mut sink, stream) = socket.split();
@@ -134,34 +145,35 @@ pub async fn send_file(
     };
     let _ = sink.close().await;
     match event {
-        StreamEvent::Done { path, size, sha256, .. } => {
-            if size != request.size || sha256 != request.sha256 {
+        StreamEvent::Done { path, size, sha256, file_size, .. } => {
+            if size != request.size || !sha256.eq_ignore_ascii_case(&request.sha256) {
                 bail!(
                     "the box has {size} bytes with SHA-256 {sha256}; expected {} bytes with {}",
                     request.size,
                     request.sha256
                 );
             }
-            Ok(path)
+            Ok(Sent { path, file_size })
         }
         StreamEvent::Error { message } => bail!("{message}"),
         other => bail!("unexpected answer {other:?}"),
     }
 }
 
-/// Reads file `remote` from box `id` into `sink`. Fails past `limit` bytes
-/// and when the size or SHA-256 differ from what the box sent. On failure
-/// `sink` may hold part of the file. `progress` counts the bytes received.
+/// Reads what `request` names from box `id` into `sink`: a file, a range of
+/// it, or a directory as an archive. Fails past `limit` bytes and when the
+/// size or SHA-256 differ from what the box sent. On failure `sink` may
+/// hold part of it. `progress` counts the bytes received.
 pub async fn receive_file(
     api: &Api,
     id: &str,
-    remote: &str,
+    request: &PullRequest,
     sink: &mut (impl AsyncWrite + Unpin),
     limit: Option<u64>,
     progress: Option<&Counter>,
 ) -> anyhow::Result<Received> {
     let mut socket = api.websocket(&box_path(id, "pull")).await?;
-    socket.send(json(&PullRequest { path: remote.to_owned() })?).await?;
+    socket.send(json(request)?).await?;
     let result = receive_into(&mut socket, sink, limit, progress).await;
     let _ = socket.close(None).await;
     result
@@ -191,13 +203,13 @@ async fn receive_into(
                 }
             }
             Some(Ok(Message::Text(text))) => match serde_json::from_str::<StreamEvent>(&text)? {
-                StreamEvent::Done { size: sent, sha256, mode, .. } => {
+                StreamEvent::Done { size: sent, sha256, mode, file_size, .. } => {
                     let ours = digest::hex(&hasher.finalize());
                     if sent != size || sha256 != ours {
                         bail!("received {size} bytes with SHA-256 {ours}; the box sent {sent} bytes with {sha256}");
                     }
                     sink.flush().await?;
-                    return Ok(Received { size, sha256: ours, mode });
+                    return Ok(Received { size, sha256: ours, mode, file_size });
                 }
                 StreamEvent::Error { message } => bail!("{message}"),
                 _ => {}
@@ -299,15 +311,23 @@ async fn terminal(api: &Api) -> anyhow::Result<Tty> {
     if !std::io::stdin().is_terminal() {
         bail!("-t needs a terminal on standard input; leave it out to pipe input in");
     }
-    let node: serde_json::Value = api.get("/api/v1/version").await?;
-    let version = node.get("version").and_then(serde_json::Value::as_str).unwrap_or("0.0.0");
-    let mut parts = version.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
-    if (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) < TTY_SINCE {
-        bail!("the node runs proxbox {version}; -t needs {}.{} or later there", TTY_SINCE.0, TTY_SINCE.1);
-    }
+    require_node(api, TTY_SINCE, "-t").await?;
     let (rows, cols) = window_size().unwrap_or((24, 80));
     let term = std::env::var("TERM").ok().filter(|t| !t.is_empty()).unwrap_or_else(|| "xterm-256color".to_owned());
     Ok(Tty { rows, cols, term })
+}
+
+/// Fails unless the node runs proxbox `since` or later; `feature` names
+/// what needs it. Older nodes ignore request fields they do not know, so
+/// a request that relies on one must not reach them.
+pub async fn require_node(api: &Api, since: (u32, u32), feature: &str) -> anyhow::Result<()> {
+    let node: serde_json::Value = api.get("/api/v1/version").await?;
+    let version = node.get("version").and_then(serde_json::Value::as_str).unwrap_or("0.0.0");
+    let mut parts = version.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    if (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) < since {
+        bail!("the node runs proxbox {version}; {feature} needs {}.{} or later there", since.0, since.1);
+    }
+    Ok(())
 }
 
 /// Rows and columns of the terminal on stdout or stdin.
@@ -354,70 +374,216 @@ impl Drop for RawMode {
     }
 }
 
-/// Copies a local file into a box. `remote` is an absolute path, or an
-/// existing directory to put the file in under its own name.
-pub async fn push(context: Option<&str>, id: &str, local: &Path, remote: &str) -> anyhow::Result<()> {
-    let meta = std::fs::metadata(local).with_context(|| format!("cannot read {}", local.display()))?;
-    if !meta.is_file() {
-        bail!("{} is not a regular file", local.display());
+#[derive(Debug, clap::Args)]
+pub struct PushArgs {
+    /// Box ID or name.
+    id: String,
+    /// Local file; with -r a directory, with --extract an archive.
+    local: PathBuf,
+    /// Absolute path in the box, or an existing directory there.
+    remote: String,
+    /// Copy a directory. It lands in REMOTE under its own name, as with
+    /// `scp -r`.
+    #[arg(short = 'r', long)]
+    recursive: bool,
+    /// Unpack a local .tar, .tar.gz or .tar.xz file into the directory
+    /// REMOTE.
+    #[arg(long, conflicts_with = "recursive")]
+    extract: bool,
+    /// User name or uid in the box that writes and owns the files.
+    /// Default: root.
+    #[arg(long)]
+    user: Option<String>,
+    /// Create missing directories on the way to REMOTE.
+    #[arg(short = 'p', long)]
+    parents: bool,
+    /// Permission bits of the file in the box, in octal, such as 755.
+    /// Default: those of the local file.
+    #[arg(long, value_parser = parse_mode)]
+    mode: Option<u32>,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct PullArgs {
+    /// Box ID or name.
+    id: String,
+    /// Absolute path of a file in the box; with -r a directory.
+    remote: String,
+    /// Local path, or an existing local directory.
+    local: PathBuf,
+    /// Copy a directory, as with `scp -r`: into LOCAL under its own name
+    /// when LOCAL is an existing directory, else as LOCAL.
+    #[arg(short = 'r', long)]
+    recursive: bool,
+    /// User name or uid in the box that reads the files. Default: root.
+    #[arg(long)]
+    user: Option<String>,
+}
+
+/// Octal permission bits such as `644` or `0755`.
+pub fn parse_mode(text: &str) -> Result<u32, String> {
+    u32::from_str_radix(text, 8)
+        .ok()
+        .filter(|m| *m <= 0o777)
+        .ok_or_else(|| format!("{text:?} is not octal permission bits such as 644"))
+}
+
+/// Copies a local file, a directory or the contents of an archive into a
+/// box. The node writes to a hidden file and moves it into place only after
+/// its size and SHA-256 match.
+pub async fn push(context: Option<&str>, args: PushArgs) -> anyhow::Result<()> {
+    let PushArgs { id, local, remote, recursive, extract, user, parents, mode } = args;
+    let meta = std::fs::metadata(&local).with_context(|| format!("cannot read {}", local.display()))?;
+    let name = local_name(&local)?;
+    let api = Api::new(&resolve_context(context)?)?;
+    if user.is_some() || parents || recursive || extract {
+        require_node(&api, FILES_SINCE, "--user, -p, -r and --extract").await?;
     }
-    let name = local.file_name().and_then(|n| n.to_str()).context("the local file name is not valid UTF-8")?;
-    let path = local.to_owned();
-    let (size, sha256) = tokio::task::spawn_blocking(move || hash_file(&path)).await??;
+    // A directory travels as a .tar.gz made here first, so its size and
+    // checksum are known before it is sent.
+    let packed = if recursive {
+        if !meta.is_dir() {
+            bail!("{} is not a directory", local.display());
+        }
+        let temp = TempFile::new("push");
+        let (dir, out, inner) = (local.clone(), temp.0.clone(), name.clone());
+        tokio::task::spawn_blocking(move || pack_dir(&dir, &inner, &out)).await??;
+        Some(temp)
+    } else {
+        if meta.is_dir() {
+            bail!("{} is a directory; copy it with -r", local.display());
+        }
+        if !meta.is_file() {
+            bail!("{} is not a regular file", local.display());
+        }
+        None
+    };
+    let source = packed.as_ref().map_or(local.clone(), |t| t.0.clone());
+    let archive = match (recursive, extract) {
+        (true, _) => Some(Archive::TarGz),
+        (false, true) => Some(
+            Archive::from_name(&name)
+                .with_context(|| format!("--extract needs a .tar, .tar.gz or .tar.xz file, not {name}"))?,
+        ),
+        (false, false) => None,
+    };
+    let hashed = source.clone();
+    let (size, sha256) = tokio::task::spawn_blocking(move || hash_file(&hashed)).await??;
     let request = PushRequest {
-        path: remote.to_owned(),
-        name: name.to_owned(),
-        mode: meta.permissions().mode() & 0o777,
+        path: remote,
+        name,
+        mode: mode.unwrap_or(meta.permissions().mode() & 0o777),
         size,
         sha256: sha256.clone(),
+        user,
+        parents,
+        part: None,
+        extract: archive,
     };
-    let api = Api::new(&resolve_context(context)?)?;
-    let file = tokio::fs::File::open(local).await.with_context(|| format!("cannot open {}", local.display()))?;
+    let file = tokio::fs::File::open(&source).await.with_context(|| format!("cannot open {}", source.display()))?;
     let activity = ui::activity(format!("Pushing {} to {id}", local.display()));
     activity.track(size);
-    let path = send_file(&api, id, &request, file, Some(&activity.counter())).await?;
-    activity.done(&format!("Pushed {} to {id}:{path} · {}", local.display(), ui::bytes(size)));
+    let path = send_file(&api, &id, &request, file, Some(&activity.counter())).await?.path;
+    let what = if archive.is_some() { format!("unpacked into {id}:{path}") } else { format!("to {id}:{path}") };
+    activity.done(&format!("Pushed {} {what} · {}", local.display(), ui::bytes(size)));
     ui::detail("sha256", &format!("{sha256} (checked in the box)"));
     Ok(())
 }
 
-/// Copies a regular file out of a box. `local` may be an existing
-/// directory; the file then keeps its name. The file appears only after its
-/// SHA-256 matches.
-pub async fn pull(context: Option<&str>, id: &str, remote: &str, local: &Path) -> anyhow::Result<()> {
-    let target: PathBuf = if local.is_dir() {
-        let name = remote.rsplit('/').next().filter(|n| !n.is_empty() && *n != "." && *n != "..");
-        local.join(name.with_context(|| format!("{remote} names no file"))?)
-    } else {
-        local.to_owned()
-    };
-    let dir = match target.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir.to_owned(),
-        _ => PathBuf::from("."),
-    };
-    let file_name = target.file_name().and_then(|n| n.to_str()).context("the local file name is not valid UTF-8")?;
-    let temp = dir.join(format!(".{file_name}.proxbox-{}", digest::random_hex(4)));
-
+/// Copies a regular file, or with -r a directory, out of a box. A file
+/// appears only after its SHA-256 matches; a directory is unpacked only
+/// after the archive's does.
+pub async fn pull(context: Option<&str>, args: PullArgs) -> anyhow::Result<()> {
+    let PullArgs { id, remote, local, recursive, user } = args;
     let api = Api::new(&resolve_context(context)?)?;
+    if user.is_some() || recursive {
+        require_node(&api, FILES_SINCE, "--user and -r").await?;
+    }
+    let base = remote.trim_end_matches('/').rsplit('/').next().filter(|n| !n.is_empty() && *n != "." && *n != "..");
+    let target: PathBuf = if local.is_dir() {
+        local.join(base.with_context(|| format!("{remote} names no file; give a local name"))?)
+    } else {
+        local.clone()
+    };
+    let request =
+        PullRequest { path: remote.clone(), user, archive: recursive.then_some(Archive::TarGz), ..Default::default() };
+    let temp = if recursive {
+        TempFile::new("pull")
+    } else {
+        let dir = match target.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.to_owned(),
+            _ => PathBuf::from("."),
+        };
+        let file_name =
+            target.file_name().and_then(|n| n.to_str()).context("the local file name is not valid UTF-8")?;
+        TempFile(dir.join(format!(".{file_name}.proxbox-{}", digest::random_hex(4))))
+    };
     let mut file =
-        tokio::fs::File::create_new(&temp).await.with_context(|| format!("cannot create {}", temp.display()))?;
+        tokio::fs::File::create_new(&temp.0).await.with_context(|| format!("cannot create {}", temp.0.display()))?;
     let activity = ui::activity(format!("Pulling {id}:{remote}"));
     let counter = activity.counter();
-    let result = async {
-        let received = receive_file(&api, id, remote, &mut file, None, Some(&counter)).await?;
-        file.set_permissions(std::fs::Permissions::from_mode(received.mode & 0o777)).await?;
-        file.sync_all().await?;
-        std::fs::rename(&temp, &target).with_context(|| format!("cannot replace {}", target.display()))?;
-        Ok::<_, anyhow::Error>(received)
+    let received = receive_file(&api, &id, &request, &mut file, None, Some(&counter)).await?;
+    file.sync_all().await?;
+    drop(file);
+    if recursive {
+        let (archive, dir) = (temp.0.clone(), target.clone());
+        tokio::task::spawn_blocking(move || unpack_here(&archive, &dir)).await??;
+    } else {
+        std::fs::set_permissions(&temp.0, std::fs::Permissions::from_mode(received.mode & 0o777))?;
+        std::fs::rename(&temp.0, &target).with_context(|| format!("cannot replace {}", target.display()))?;
     }
-    .await;
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    let received = result?;
     activity.done(&format!("Pulled {id}:{remote} to {} · {}", target.display(), ui::bytes(received.size)));
     ui::detail("sha256", &format!("{} (checked here)", received.sha256));
     Ok(())
+}
+
+/// A local file removed when dropped, unless it was renamed away first.
+struct TempFile(PathBuf);
+
+impl TempFile {
+    fn new(what: &str) -> Self {
+        Self(std::env::temp_dir().join(format!("proxbox-{what}-{}", digest::random_hex(6))))
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The last component of a local path, as UTF-8.
+fn local_name(path: &Path) -> anyhow::Result<String> {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_owned)
+        .with_context(|| format!("{} has no UTF-8 file name", path.display()))
+}
+
+/// Writes directory `dir` as a .tar.gz to `out`, its entries under `name/`.
+/// Symbolic links go in as links.
+fn pack_dir(dir: &Path, name: &str, out: &Path) -> anyhow::Result<()> {
+    let file = std::fs::File::create_new(out).with_context(|| format!("cannot create {}", out.display()))?;
+    let gz = flate2::write::GzEncoder::new(std::io::BufWriter::new(file), flate2::Compression::fast());
+    let mut tar = tar::Builder::new(gz);
+    tar.follow_symlinks(false);
+    tar.append_dir_all(name, dir).with_context(|| format!("cannot read {}", dir.display()))?;
+    tar.into_inner()?.finish()?.flush()?;
+    Ok(())
+}
+
+/// Unpacks the .tar.gz `archive` into `dir`, made first if missing. Files
+/// get the box's permission bits and belong to the local user.
+fn unpack_here(archive: &Path, dir: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    let file = std::fs::File::open(archive)?;
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(std::io::BufReader::new(file)));
+    tar.set_preserve_permissions(true);
+    tar.set_preserve_mtime(true);
+    tar.set_overwrite(true);
+    tar.unpack(dir).with_context(|| format!("cannot unpack into {}", dir.display()))
 }
 
 /// The first text event from the node.

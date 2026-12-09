@@ -7,7 +7,7 @@
 //! privileged work. This mirrors the `pveproxy`/`pvedaemon` split.
 
 mod attach;
-mod boxfs;
+pub mod boxfs;
 pub mod cluster;
 mod fdpass;
 mod forward;

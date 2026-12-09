@@ -87,11 +87,23 @@ pub struct WorkerRequest {
 pub enum WorkerReply {
     Created(BoxInfo),
     Deleted,
-    Exited { code: i32, timed_out: bool },
-    Transferred { path: String, size: u64, sha256: String, mode: u32 },
+    Exited {
+        code: i32,
+        timed_out: bool,
+    },
+    Transferred {
+        path: String,
+        size: u64,
+        sha256: String,
+        mode: u32,
+        #[serde(default)]
+        file_size: Option<u64>,
+    },
     Cancelled,
     Members(Vec<Member>),
-    Placed { node: String },
+    Placed {
+        node: String,
+    },
 }
 
 /// Why a worker request failed. `kind` lets the front choose an HTTP status.

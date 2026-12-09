@@ -89,9 +89,10 @@ flowchart LR
 
 The worker accepts only typed requests. Except for `create`, each names a VMID
 on its own node that is in the `proxbox` pool and carries the `proxbox` tag.
-The only host program it starts is `/usr/bin/lxc-attach`, with fixed options
-and the caller's argv after `--`, never through a shell. It never gives the
-service token to the front.
+The only host programs it starts are `/usr/bin/lxc-attach`, with fixed
+options and the caller's argv after `--`, never through a shell, and itself as
+the file helper (`proxbox __boxfs`). It never gives the service token to the
+front.
 
 ### Identity and permissions
 
@@ -180,17 +181,39 @@ used only to find boxes.
   dies). `lxc-attach` therefore starts in a new process group, which the
   command inherits. A timeout or a client disconnect sends SIGTERM to the
   group, then SIGKILL after 2 seconds, before the group leader is reaped.
-- **push, pull:** in-process, with no program run inside the box. The worker
-  opens `/proc/PID/root` of the container's init, checks that the PID is in
-  the container's cgroup, then does every file operation on a new thread
-  that has taken the host IDs of the box's root user and so holds no
-  capabilities. Host root would otherwise reach host-owned files the box can
-  see but not open, such as `/proc/kcore`. Paths resolve with `openat2`,
-  `RESOLVE_IN_ROOT` and `RESOLVE_NO_MAGICLINKS`, so `..`, symlinks and
-  `/proc/*/root` cannot leave the box. Only regular files move. A push
-  writes a temporary file and renames it into place after the size and
-  SHA-256 match; a pull ends with the SHA-256, which the client checks
-  before renaming its own temporary file.
+- **push, pull:** no program runs inside the box. The worker opens the
+  user and mount namespaces of the container's init (`/proc/PID/ns/user`
+  and `ns/mnt`), checks that the PID is in the container's cgroup, then
+  starts a file helper: itself, `proxbox __boxfs`, with those namespaces and
+  the data socket as descriptors. Before it touches a path the helper joins
+  the box's user namespace, then its mount namespace, so `/` is the box's
+  root, and takes the IDs of the box user the request names (root by
+  default). As root of the box it holds capabilities only in the box's user
+  namespace: it can open what root in the box can open, files in other
+  users' 0700 directories included, as `exec` can. Host-owned files the box
+  can see, such as `/proc/kcore` and `/proc/sys`, belong to IDs the box does
+  not map, so no capability in the box overrides their permissions. Paths
+  and symbolic links resolve in the box's mount namespace and cannot leave
+  it; `/proc/1` there is the box's own init. Joining a user namespace needs
+  a single-threaded process, so the helper is a new process that runs before
+  any thread starts. As any other user, the helper has no capabilities and
+  the file permissions in the box decide.
+- A push writes a hidden temporary file next to the target and renames it
+  into place after the size and SHA-256 match; a pull ends with the
+  SHA-256, which the client checks before renaming its own temporary file.
+  A push can make missing parent directories (`parents`), as the writing
+  user. It can carry an archive (tar, tar.gz or tar.xz) to unpack into a
+  directory; files then belong to the writing user, not to the IDs in the
+  archive. A pull can send a directory as such an archive. The CLI moves
+  directories this way (`push -r`, `pull -r`) and streams files of any size.
+- MCP calls carry at most 16 MiB. A larger push goes in parts: each names
+  an upload and its offset; the box keeps the parts in
+  `.proxbox-upload-<name>` next to the target and moves the file into place
+  with the last part, which must carry the whole file's SHA-256: the part
+  checksums cannot show that no part is missing, and a gap would read as
+  zeros. A part at offset 0 starts the upload from empty. A larger
+  pull goes in ranges (`offset`, `length`); each answer gives the whole
+  file's size.
 - **exec -t:** the client sends its window size and `TERM` in the request.
   The front opens a pty and passes the slave three times as the command's
   streams. The worker starts `lxc-attach` in a new session with the slave as
@@ -301,7 +324,8 @@ stateDiagram-v2
   tool then calls the node's own API over loopback with that token, so the
   tools have exactly the token's rights and reach boxes on every node through
   normal forwarding. `exec` keeps 1 MiB of each output stream and counts the
-  rest; files move up to 16 MiB as text or base64.
+  rest; a file call moves up to 16 MiB as text or base64, with parts and
+  ranges for larger files.
 - `/mcp` keeps rmcp's `Host` check against DNS rebinding. It answers to the
   node name, the addresses on the node's interfaces, the names `/etc/hosts`
   gives those addresses, loopback, and `mcp_allowed_hosts` from the cluster

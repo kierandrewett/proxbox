@@ -240,8 +240,51 @@ EOF
     GOT="$("$CLI" exec "$ID" -- tool.sh < /dev/null 2>>"$LOG")" || true
     [ "$GOT" = script-ran ] && check "pushed script runs from PATH" ok || check "pushed script runs from PATH" fail
 
+    log "push and pull as root and as a user, into directories root does not own"
+    "$CLI" exec "$ID" -- sh -c 'useradd -m -s /bin/sh node && chmod 700 /home/node' < /dev/null >>"$LOG" 2>&1 || true
+    "$CLI" push "$ID" "$WORK/tool.sh" /home/node/ >>"$LOG" 2>&1 \
+        && check "root pushes into a 0700 directory of another user" ok \
+        || check "root pushes into a 0700 directory of another user" fail
+    "$CLI" push --user node -p --mode 600 "$ID" "$WORK/tool.sh" /home/node/a/b/secret.sh >>"$LOG" 2>&1 || true
+    GOT="$("$CLI" exec "$ID" -- stat -c '%U:%G %a' /home/node/a /home/node/a/b/secret.sh < /dev/null 2>>"$LOG" | tr '\n' ' ')" || true
+    [ "$GOT" = "node:node 755 node:node 600 " ] && check "push --user -p makes the user's directories and file" ok \
+        || check "push --user -p makes the user's directories and file (got $GOT)" fail
+    rm -f "$WORK/secret.sh"
+    "$CLI" pull --user node "$ID" /home/node/a/b/secret.sh "$WORK/secret.sh" >>"$LOG" 2>&1 && cmp -s "$WORK/tool.sh" "$WORK/secret.sh" \
+        && check "pull --user reads the user's own file" ok || check "pull --user reads the user's own file" fail
+    rm -f "$WORK/other.sh"
+    if "$CLI" pull --user 65534 "$ID" /home/node/a/b/secret.sh "$WORK/other.sh" >>"$LOG" 2>&1 || [ -e "$WORK/other.sh" ]; then
+        check "pull as another user is refused by the file's permissions" fail
+    else
+        check "pull as another user is refused by the file's permissions" ok
+    fi
+
+    log "push and pull directories and archives"
+    mkdir -p "$WORK/tree/sub/deeper"
+    head -c 300000 /dev/urandom > "$WORK/tree/sub/deeper/blob"
+    printf 'top\n' > "$WORK/tree/top.txt"
+    chmod 750 "$WORK/tree/sub"
+    ln -s top.txt "$WORK/tree/link"
+    "$CLI" push -r "$ID" "$WORK/tree" /root >>"$LOG" 2>&1 || true
+    GOT="$("$CLI" exec "$ID" -- sh -c 'cd /root/tree && stat -c %a sub && readlink link && sha256sum sub/deeper/blob | cut -c1-64' \
+        < /dev/null 2>>"$LOG" | tr '\n' ' ')" || true
+    WANT="750 top.txt $(sha256sum "$WORK/tree/sub/deeper/blob" | cut -c1-64) "
+    [ "$GOT" = "$WANT" ] && check "push -r copies a directory with modes and links" ok \
+        || check "push -r copies a directory with modes and links (got $GOT)" fail
+    rm -rf "$WORK/back"
+    mkdir "$WORK/back"
+    "$CLI" pull -r "$ID" /root/tree "$WORK/back" >>"$LOG" 2>&1 || true
+    diff -r --no-dereference "$WORK/tree" "$WORK/back/tree" >>"$LOG" 2>&1 \
+        && check "pull -r brings the directory back unchanged" ok || check "pull -r brings the directory back unchanged" fail
+    tar -C "$WORK/tree" -cJf "$WORK/tree.tar.xz" .
+    "$CLI" push --extract -p "$ID" "$WORK/tree.tar.xz" /srv/unpacked >>"$LOG" 2>&1 || true
+    GOT="$("$CLI" exec "$ID" -- cat /srv/unpacked/top.txt < /dev/null 2>>"$LOG")" || true
+    [ "$GOT" = top ] && check "push --extract unpacks a .tar.xz into a new directory" ok \
+        || check "push --extract unpacks a .tar.xz into a new directory (got $GOT)" fail
+    rm -rf "$WORK/tree" "$WORK/back" "$WORK/tree.tar.xz"
+
     log "files stay inside the box"
-    echo "echo 'proxbox e2e host file' > /root/proxbox-e2e-host-file" | node
+    echo "echo 'proxbox e2e host file' > /root/proxbox-e2e-host-file; hostname > /root/proxbox-e2e-node-name" | node
     "$CLI" exec "$ID" -- sh -c 'ln -s /root/proxbox-e2e-host-file /tmp/to-host; ln -s ../../../../../../.. /tmp/up' \
         < /dev/null 2>>"$LOG" || true
     refused() { # BOX_PATH: pull must fail and leave nothing behind
@@ -254,9 +297,24 @@ EOF
     }
     refused /tmp/to-host
     refused /tmp/up/root/proxbox-e2e-host-file
-    refused /proc/1/root/etc/hostname
     refused /proc/kcore
-    echo "rm -f /root/proxbox-e2e-host-file" | node
+    # /proc/1 in the box is the box's own init, so this reads the box's file.
+    rm -f "$WORK/hostname"
+    "$CLI" pull "$ID" /proc/1/root/etc/hostname "$WORK/hostname" >>"$LOG" 2>&1 || true
+    NODE_NAME="$(echo 'cat /root/proxbox-e2e-node-name' | $E2E_ROOT 2>>"$LOG" | tail -1)"
+    [ -s "$WORK/hostname" ] && [ "$(cat "$WORK/hostname")" != "$NODE_NAME" ] \
+        && check "/proc/1/root in the box is the box's root, not the node's" ok \
+        || check "/proc/1/root in the box is the box's root, not the node's" fail
+    "$CLI" push "$ID" "$WORK/tool.sh" /tmp/up/root/proxbox-e2e-escape >>"$LOG" 2>&1 || true
+    LEAKED="$(echo 'test -e /root/proxbox-e2e-escape && echo leaked || echo kept; rm -f /root/proxbox-e2e-escape' | $E2E_ROOT 2>>"$LOG" | tail -1)"
+    [ "$LEAKED" = kept ] && check "a push through a symlink that climbs out stays in the box" ok \
+        || check "a push through a symlink that climbs out stays in the box" fail
+    if "$CLI" push "$ID" "$WORK/tool.sh" /proc/sys/kernel/hostname >>"$LOG" 2>&1; then
+        check "push to a node-owned file under /proc/sys is refused" fail
+    else
+        check "push to a node-owned file under /proc/sys is refused" ok
+    fi
+    echo "rm -f /root/proxbox-e2e-host-file /root/proxbox-e2e-node-name" | node
 
     log "network: internet yes, node no"
     RC="$(reach "$ID" 1.1.1.1 443)"

@@ -133,26 +133,114 @@ pub const TIMED_OUT_CODE: i32 = 124;
 /// follows as binary messages, then `StreamEvent::Eof`. The server answers
 /// with `StreamEvent::Done` after the file is in place and its SHA-256
 /// matches.
+///
+/// `user`, `parents`, `part` and `extract` need nodes from 0.7.0
+/// (`FILES_SINCE`); older nodes ignore them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PushRequest {
     /// Absolute path in the box. If it names a directory, the file goes into
-    /// it as `name`.
+    /// it as `name`. With `extract`, the directory to unpack into.
     pub path: String,
     /// File name to use when `path` is a directory.
     pub name: String,
     /// Permission bits for the new file.
     pub mode: u32,
+    /// Size of the bytes this request sends: the whole file, or the part.
     pub size: u64,
-    /// Lower-case hex SHA-256 of the whole file.
+    /// Lower-case hex SHA-256 of the bytes this request sends.
     pub sha256: String,
+    /// User name or numeric uid in the box that writes the file and owns
+    /// it. `None` writes as root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Create missing parent directories, as `mkdir -p` does.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub parents: bool,
+    /// The bytes are one part of a larger file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<PushPart>,
+    /// The bytes are an archive to unpack into the directory `path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extract: Option<Archive>,
 }
+
+/// One part of a file sent in several pushes, for clients that cannot
+/// stream a large file in one request (MCP). The box keeps the parts in a
+/// hidden file next to the target, `.proxbox-upload-<upload>`, and moves it
+/// into place with the last part.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushPart {
+    /// Client-chosen name of the upload: 1 to 64 of `a-z`, `0-9`, `-` and
+    /// `_`. Every part of one file uses the same name.
+    pub upload: String,
+    /// Where this part starts in the file. The part at offset 0 starts the
+    /// upload again from empty, so send it first.
+    pub offset: u64,
+    /// True on the last part: the file must then be `offset + size` bytes
+    /// long, and it goes into place.
+    pub last: bool,
+    /// SHA-256 of the whole file. Required with the last part: the part
+    /// checksums alone cannot show that no part is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_sha256: Option<String>,
+}
+
+/// Archive formats for `PushRequest::extract` and `PullRequest::archive`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Archive {
+    #[serde(rename = "tar")]
+    Tar,
+    #[serde(rename = "tar.gz")]
+    TarGz,
+    #[serde(rename = "tar.xz")]
+    TarXz,
+}
+
+impl Archive {
+    /// The format a file name's extension names, such as `x.tar.gz`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        let name = name.to_ascii_lowercase();
+        if name.ends_with(".tar") {
+            Some(Self::Tar)
+        } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+            Some(Self::TarGz)
+        } else if name.ends_with(".tar.xz") || name.ends_with(".txz") {
+            Some(Self::TarXz)
+        } else {
+            None
+        }
+    }
+}
+
+/// The first proxbox version whose nodes take `PushRequest::user`,
+/// `parents`, `part` and `extract`, and `PullRequest::user`, `offset`,
+/// `length` and `archive`.
+pub const FILES_SINCE: (u32, u32) = (0, 7);
 
 /// First message on `GET /api/v1/boxes/{key}/pull` (WebSocket). The server
 /// sends the file as binary messages, then `StreamEvent::Done`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PullRequest {
-    /// Absolute path of a regular file in the box.
+    /// Absolute path of a regular file in the box; with `archive`, of a
+    /// directory.
     pub path: String,
+    /// User name or numeric uid in the box that reads the file. `None`
+    /// reads as root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Send the file from this byte on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    /// Send at most this many bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length: Option<u64>,
+    /// Send the directory `path` as an archive of this format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<Archive>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Text messages on the exec, push and pull WebSockets.
@@ -173,12 +261,16 @@ pub enum StreamEvent {
         cols: u16,
     },
     /// A push or pull finished and the checksum matched. `path` is where the
-    /// file is in the box; `mode` holds its permission bits.
+    /// file is in the box; `mode` holds its permission bits. `size` and
+    /// `sha256` cover the bytes sent; `file_size` is the size of the whole
+    /// file when that differs (a part, or a range of a pull).
     Done {
         path: String,
         size: u64,
         sha256: String,
         mode: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_size: Option<u64>,
     },
     Error {
         message: String,

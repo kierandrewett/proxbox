@@ -14,7 +14,7 @@ use serde_json::Value;
 use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
 
 use super::attach;
-use super::boxfs::{self, BoxRoot, Transferred};
+use super::boxfs::{self, BoxNs, Transferred};
 use super::cluster::{self, CreateLock, Reservation};
 use super::fdpass::{self, FdInbox};
 use super::ipc::{ErrorKind, WorkerError, WorkerOp, WorkerReply, err};
@@ -126,9 +126,7 @@ impl Worker {
         let kind = if request.tty.is_some() { fdpass::Kind::Terminal } else { fdpass::Kind::Pipe };
         let stdio = self.fds.take(id, 3, kind).await?;
         attach::validate(request)?;
-        let root = self.open_box(vmid).await?;
-        let user = root.user(request.user.as_deref()).await?;
-        drop(root);
+        let user = self.open_box(vmid).await?.user(request.user.as_deref()).await?;
         let (stop, cancel) = oneshot::channel();
         self.execs.lock().unwrap_or_else(|e| e.into_inner()).insert(id, stop);
         eprintln!("[exec] VMID {vmid} as {}: {}", user.name, request.argv.first().map_or("", String::as_str));
@@ -144,14 +142,10 @@ impl Worker {
     async fn push(&self, id: u64, vmid: u32, request: PushRequest) -> Result<Transferred, WorkerError> {
         let data = self.data_socket(id).await?;
         boxfs::check_box_path(&request.path)?;
-        if request.sha256.len() != 64 || !request.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(err(ErrorKind::Invalid, "sha256 must be 64 hex digits".to_owned()));
-        }
-        let root = self.open_box(vmid).await?;
+        let ns = self.open_box(vmid).await?;
         let hold = self.activity.hold(vmid);
         self.renew(vmid).await;
-        let PushRequest { path, name, mode, size, sha256 } = request;
-        let done = root.push(path, name, mode, size, sha256.to_ascii_lowercase(), data).await;
+        let done = ns.push(request, data).await;
         drop(hold);
         self.renew(vmid).await;
         let done = done?;
@@ -162,10 +156,10 @@ impl Worker {
     async fn pull(&self, id: u64, vmid: u32, request: PullRequest) -> Result<Transferred, WorkerError> {
         let data = self.data_socket(id).await?;
         boxfs::check_box_path(&request.path)?;
-        let root = self.open_box(vmid).await?;
+        let ns = self.open_box(vmid).await?;
         let hold = self.activity.hold(vmid);
         self.renew(vmid).await;
-        let done = root.pull(request.path, data).await;
+        let done = ns.pull(request, data).await;
         drop(hold);
         self.renew(vmid).await;
         let done = done?;
@@ -248,7 +242,7 @@ impl Worker {
     }
 
     /// The socket a push or pull request carried, in blocking mode for the
-    /// file thread.
+    /// file helper.
     async fn data_socket(&self, id: u64) -> Result<UnixStream, WorkerError> {
         let fd = self.fds.take(id, 1, fdpass::Kind::Socket).await?.pop().expect("take returns the count asked for");
         let socket = UnixStream::from(fd);
@@ -256,8 +250,8 @@ impl Worker {
         Ok(socket)
     }
 
-    /// The root of a running box on this node.
-    async fn open_box(&self, vmid: u32) -> Result<BoxRoot, WorkerError> {
+    /// The namespaces of a running box on this node.
+    async fn open_box(&self, vmid: u32) -> Result<BoxNs, WorkerError> {
         self.local_box(vmid).await?;
         #[derive(Deserialize)]
         struct Current {
@@ -276,7 +270,7 @@ impl Worker {
             .and_then(|p| u32::try_from(p).ok())
             .filter(|&p| p > 1)
             .ok_or_else(|| err(ErrorKind::Failed, format!("Proxmox reports no PID for running box VMID {vmid}")))?;
-        BoxRoot::open(vmid, pid)
+        BoxNs::open(vmid, pid)
     }
 
     async fn create(&self, owner: &str, request: &CreateRequest) -> Result<BoxInfo, WorkerError> {
@@ -644,7 +638,7 @@ impl Worker {
 }
 
 fn transferred(t: Transferred) -> WorkerReply {
-    WorkerReply::Transferred { path: t.path, size: t.size, sha256: t.sha256, mode: t.mode }
+    WorkerReply::Transferred { path: t.path, size: t.size, sha256: t.sha256, mode: t.mode, file_size: t.file_size }
 }
 
 /// Builds the API view of a box from its own config and live status, not

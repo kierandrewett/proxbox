@@ -11,7 +11,6 @@ mod serve;
 mod settings;
 mod ui;
 
-use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -69,24 +68,11 @@ enum Command {
         #[arg(long)]
         user: Option<String>,
     },
-    /// Copy a local file into a box.
-    Push {
-        /// Box ID or name.
-        id: String,
-        /// Local file.
-        local: PathBuf,
-        /// Absolute path in the box, or an existing directory there.
-        remote: String,
-    },
-    /// Copy a file out of a box.
-    Pull {
-        /// Box ID or name.
-        id: String,
-        /// Absolute path of a file in the box.
-        remote: String,
-        /// Local path, or an existing local directory.
-        local: PathBuf,
-    },
+    /// Copy a local file, a directory (-r) or an archive's contents
+    /// (--extract) into a box.
+    Push(remote::PushArgs),
+    /// Copy a file, or a directory (-r), out of a box.
+    Pull(remote::PullArgs),
     /// Set up proxbox on this Proxmox cluster (run once, as root, on any node).
     Init(init::InitArgs),
     /// Serve the box tools to an MCP client: over stdio with the current
@@ -98,8 +84,25 @@ enum Command {
     Front,
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    // The file helper joins a box's user namespace, which only a
+    // single-threaded process may do: it must run before the runtime
+    // starts its threads.
+    let mut raw = std::env::args();
+    if raw.nth(1).as_deref() == Some(serve::boxfs::HELPER_ARG) {
+        serve::boxfs::helper_main(&raw.next().unwrap_or_default());
+    }
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            ui::error(&anyhow::anyhow!("cannot start the async runtime: {e}"));
+            return ExitCode::FAILURE;
+        }
+    };
+    runtime.block_on(run())
+}
+
+async fn run() -> ExitCode {
     let args = Cli::parse();
     let context = args.context.as_deref();
     let result = match args.command {
@@ -110,8 +113,8 @@ async fn main() -> ExitCode {
         Command::Sweep { yes, json } => cli::sweep(context, yes, json).await,
         Command::Exec(exec) => return exit_code(remote::exec(context, exec).await),
         Command::Shell { id, user } => return exit_code(remote::shell(context, id, user).await),
-        Command::Push { id, local, remote: path } => remote::push(context, &id, &local, &path).await,
-        Command::Pull { id, remote: path, local } => remote::pull(context, &id, &path, &local).await,
+        Command::Push(push) => remote::push(context, push).await,
+        Command::Pull(pull) => remote::pull(context, pull).await,
         Command::Init(init) => init::run(&init),
         Command::Mcp(args) => mcp::run(context, args).await,
         Command::Serve => serve::run().await,

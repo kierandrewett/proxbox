@@ -17,9 +17,12 @@ import argparse
 import asyncio
 import base64
 import contextlib
+import hashlib
+import io
 import json
 import os
 import sys
+import tarfile
 import uuid
 
 from mcp import ClientSession, StdioServerParameters
@@ -100,15 +103,70 @@ async def scenario(session, node):
     check("push_file writes a binary file from base64", not error and pushed["size"] == len(binary), str(pushed))
     error, pulled = await call(session, "pull_file", {"box": box, "path": "/root/blob.bin"})
     check(
-        "pull_file returns the same bytes as base64",
-        not error and base64.b64decode(pulled.get("content_base64", "")) == binary,
+        "pull_file returns binary bytes as base64",
+        not error and pulled.get("encoding") == "base64" and base64.b64decode(pulled.get("content", "")) == binary,
         "" if not error else str(pulled),
     )
     error, pulled = await call(session, "pull_file", {"box": box, "path": "/usr/local/bin/hello"})
-    check("pull_file returns text with its mode", not error and pulled.get("content") == script and pulled["mode"] == "755", str(pulled))
+    check(
+        "pull_file returns text with its mode",
+        not error and pulled.get("encoding") == "utf-8" and pulled.get("content") == script and pulled["mode"] == "755",
+        str(pulled),
+    )
 
-    error, message = await call(session, "pull_file", {"box": box, "path": "/proc/1/root/etc/hostname"})
-    check("pull_file cannot leave the box", error, str(message))
+    # A file larger than one call: three parts of 8 MiB, then read back in
+    # ranges of 16 MiB.
+    big = os.urandom(24 << 20)
+    part = 8 << 20
+    upload = uuid.uuid4().hex[:12]
+    results = []
+    for offset in range(0, len(big), part):
+        chunk = big[offset : offset + part]
+        last = offset + part >= len(big)
+        args = {"box": box, "path": "/root/big/file.bin", "content_base64": base64.b64encode(chunk).decode(),
+                "upload": upload, "offset": offset, "last": last, "parents": True}
+        if last:
+            args["file_sha256"] = hashlib.sha256(big).hexdigest()
+        results.append(await call(session, "push_file", args))
+    ok = all(not e for e, _ in results) and results[-1][1].get("complete") and not results[0][1].get("complete")
+    check("push_file sends a 24 MiB file in three parts", ok, str([r if e else {k: v for k, v in r.items()} for e, r in results]))
+    got, offset, eof = b"", 0, False
+    while not eof:
+        error, pulled = await call(session, "pull_file", {"box": box, "path": "/root/big/file.bin", "offset": offset, "encoding": "base64"})
+        if error:
+            break
+        got += base64.b64decode(pulled["content"])
+        offset += pulled["size"]
+        eof = pulled["eof"]
+    check("pull_file reads the 24 MiB file back in ranges", got == big, f"got {len(got)} bytes")
+    error, message = await call(session, "push_file", {"box": box, "path": "/root/big/gap.bin", "content": "tail",
+                                                      "upload": "gap", "offset": 1000, "last": True})
+    check("push_file refuses a last part without file_sha256", error and "file_sha256" in str(message), str(message))
+
+    error, pushed = await call(session, "push_file", {"box": box, "path": "/home/nobody-owned/x.txt", "content": "x",
+                                                     "user": "65534", "parents": True})
+    check("push_file as an unprivileged user cannot create directories under /home", error, str(pushed))
+
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:gz") as tar:
+        data = b"inside the archive\n"
+        info = tarfile.TarInfo("pkg/readme.txt")
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    error, pushed = await call(session, "push_file", {"box": box, "path": "/opt/unpacked", "extract": "tar.gz", "parents": True,
+                                                     "content_base64": base64.b64encode(archive.getvalue()).decode()})
+    error2, ran = await call(session, "exec", {"box": box, "argv": ["cat", "/opt/unpacked/pkg/readme.txt"]})
+    check("push_file with extract unpacks a tar.gz", not error and not error2 and ran["stdout"] == "inside the archive\n", str(pushed))
+    error, pulled = await call(session, "pull_file", {"box": box, "path": "/opt/unpacked", "archive": "tar.gz"})
+    names = []
+    if not error:
+        with tarfile.open(fileobj=io.BytesIO(base64.b64decode(pulled["content"])), mode="r:gz") as tar:
+            names = tar.getnames()
+    check("pull_file with archive returns the directory as a tar.gz",
+          "pkg/readme.txt" in [n.removeprefix("./") for n in names], str(names or pulled))
+
+    error, message = await call(session, "pull_file", {"box": box, "path": "/proc/kcore"})
+    check("pull_file cannot read node-owned files", error, str(message))
 
     error, boxes = await call(session, "list_boxes", {})
     check("list_boxes shows the box", not error and any(b["id"] == box for b in boxes), str(boxes))

@@ -306,12 +306,23 @@ losing the connection ends the shell; reattaching is not built yet.
 | Exit code | The command's own; 124 when `--timeout` stopped it; 255 when proxbox could not run it |
 | Connection drops | The command is stopped |
 
-`push` and `pull` copy one regular file. The file appears under its final
-name only after its SHA-256 matches. Files keep their permission bits.
+`push` and `pull` copy one file of any size, or a directory with `-r`, as
+`scp -r` does. A file appears under its final name only after its SHA-256
+matches, and keeps its permission bits. `push --extract` unpacks a local
+`.tar`, `.tar.gz` or `.tar.xz` into a directory in the box.
 
-Paths in the box are absolute; a path that is a directory takes the file
-under its own name. A path cannot reach outside the box through `..`,
-symlinks or `/proc`.
+```sh
+proxbox push -r build ./src /root/            # makes /root/src
+proxbox push --user dev -p build ./notes.md /home/dev/docs/notes.md
+proxbox pull -r build /root/src/target/release ./out
+```
+
+Files are read and written as root of the box unless `--user` names another
+user; that user then owns what it writes, and the box's own permissions
+decide, as for `exec --user`. `-p` makes missing directories. Paths in the
+box are absolute; a path that is a directory takes the file under its own
+name. A path resolves inside the box, so `..`, symlinks and `/proc` cannot
+reach the node.
 
 ### Clusters
 
@@ -330,8 +341,8 @@ tools. It can do exactly what its Proxmox token can do through the CLI.
 | `create_box` | Makes a box and waits until it runs. Optional `request_id` makes retries safe. |
 | `list_boxes` | Lists the token's boxes on every node. |
 | `exec` | Runs a command (`argv`, optional `stdin`, `user`, `timeout_secs`). Returns the exit code, standard output and standard error, keeping the first 1 MiB of each. |
-| `push_file` | Writes a file of up to 16 MiB, from text or base64. |
-| `pull_file` | Reads a file of up to 16 MiB, as text or base64. |
+| `push_file` | Writes a file from text or base64 (`user`, `parents`, `mode`). Up to 16 MiB a call; larger files go in parts (`upload`, `offset`, `last`, `file_sha256`). `extract` unpacks a tar, tar.gz or tar.xz into a directory. |
+| `pull_file` | Reads a file as UTF-8 text or base64 (`encoding`). Up to 16 MiB a call; larger files in ranges (`offset`, `length`, `eof`). `archive` returns a directory as a tar, tar.gz or tar.xz. |
 | `delete_box` | Deletes a box. |
 | `sweep_boxes` | Deletes every box of the token; needs `confirm: true`. |
 
