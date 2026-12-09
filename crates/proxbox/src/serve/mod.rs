@@ -57,6 +57,7 @@ pub async fn run() -> anyhow::Result<()> {
             "[serve] IPv4 forwarding is off on this node, so its boxes have no internet; set net.ipv4.ip_forward=1"
         );
     }
+    warn_missing_node_addresses();
 
     let (cert_path, key_path) = served_certificate();
     let tls_cert_pem = std::fs::read_to_string(cert_path).with_context(|| format!("cannot read {cert_path}"))?;
@@ -134,6 +135,35 @@ pub async fn run() -> anyhow::Result<()> {
                 return Ok(());
             }
         }
+    }
+}
+
+/// Logs a warning when an IPv4 address of this node is not in the node IP
+/// set: boxes on other nodes could reach it. `proxbox init` on this node
+/// adds them. After an upgrade that added the IP set, every address is
+/// missing until `init` runs again.
+fn warn_missing_node_addresses() {
+    let cluster_fw = std::fs::read_to_string(paths::CLUSTER_FIREWALL).unwrap_or_default();
+    let entries = crate::firewall::ipset_entries(&cluster_fw, crate::firewall::NODES_IPSET);
+    let addresses = match crate::firewall::local_addresses() {
+        Ok(addresses) => addresses,
+        Err(e) => {
+            eprintln!("[serve] cannot list this node's addresses: {e}");
+            return;
+        }
+    };
+    let missing: Vec<String> = addresses
+        .into_iter()
+        .filter(|ip| !crate::firewall::ipset_covers(&entries, *ip))
+        .map(|ip| ip.to_string())
+        .collect();
+    if !missing.is_empty() {
+        eprintln!(
+            "[serve] this node's addresses {} are not in firewall IP set {}, so boxes on other nodes can reach \
+             them; run `proxbox init` on this node",
+            missing.join(", "),
+            crate::firewall::NODES_IPSET
+        );
     }
 }
 

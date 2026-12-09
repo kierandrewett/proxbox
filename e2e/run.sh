@@ -67,6 +67,11 @@ log "install the package on the node"
 
 log "proxbox init"
 echo "proxbox init ${E2E_INIT_ARGS:-}" | node
+# init restarts the service; that start must find every node address in the IP set.
+WARNINGS="$(echo 'sleep 3; journalctl -q -o cat _SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value proxbox)' \
+    | $E2E_ROOT 2>>"$LOG" | tee -a "$LOG" | grep -c 'not in firewall IP set')" || true
+[ "$WARNINGS" = 0 ] && check "the service finds every node address in IP set proxbox-nodes" ok \
+    || check "the service finds every node address in IP set proxbox-nodes (warnings: $WARNINGS)" fail
 
 # make_token NAME: a token of the e2e user with the ProxboxUser role; prints
 # its secret.
@@ -256,6 +261,23 @@ EOF
     log "network: internet yes, node no"
     RC="$(reach "$ID" 1.1.1.1 443)"
     [ "$RC" = 0 ] && check "box reaches the internet" ok || check "box reaches the internet (got $RC)" fail
+
+    # Another node's public address is out of reach only through IP set
+    # proxbox-nodes. One node has no other node, so put a public address in
+    # the set for a moment and check that the box loses it.
+    IPSET=/cluster/firewall/ipset/proxbox-nodes
+    echo "pvesh get $IPSET --output-format json" | $E2E_ROOT 2>>"$LOG" | grep -q "\"$NODE_IP\"" \
+        && check "IP set proxbox-nodes holds the node address $NODE_IP" ok \
+        || check "IP set proxbox-nodes holds the node address $NODE_IP" fail
+    echo "pvesh create $IPSET --cidr 1.1.1.1 --comment proxbox-e2e && sleep 20" | node
+    RC="$(reach "$ID" 1.1.1.1 443)"
+    echo "pvesh delete $IPSET/1.1.1.1 && sleep 20" | node
+    [ "$RC" = 124 ] && check "box cannot reach an address in IP set proxbox-nodes" ok \
+        || check "box cannot reach an address in IP set proxbox-nodes (got $RC)" fail
+    RC="$(reach "$ID" 1.1.1.1 443)"
+    [ "$RC" = 0 ] && check "box reaches the address again once it leaves the IP set" ok \
+        || check "box reaches the address again once it leaves the IP set (got $RC)" fail
+
     for target in "$GATEWAY:8006" "$NODE_IP:8006" "$NODE_IP:8009" "$GATEWAY6%eth0:8006" "$GATEWAY6%eth0:22"; do
         RC="$(reach "$ID" "${target%:*}" "${target##*:}")"
         [ "$RC" = 124 ] && check "box cannot reach the node at $target" ok \

@@ -249,9 +249,14 @@ stateDiagram-v2
   all IPv6 from boxes.
 - A datacenter rule drops IPv6 arriving on the box bridge (`iface` = the
   VNet, source `::/0`). Group rules cannot name an interface.
-- Limit: a box reaches another node's public address through NAT with its
-  own node's address, so the rules above do not stop it. Clusters whose
-  nodes have only private addresses are not affected.
+- A box's traffic to another node leaves through SNAT with its own node's
+  address, so the other node cannot tell it from cluster traffic. Cluster IP
+  set `proxbox-nodes` lists every node's IPv4 addresses, and group `proxbox`
+  drops traffic to it right after the DNS rules.
+- `init` adds to the set each node's cluster address, the addresses in each
+  node's network config and the local node's interface addresses; it never
+  removes entries. At start, the service logs a warning when one of its
+  node's addresses is not in the set.
 - Proxmox applies guest firewall rules only while the datacenter firewall is
   on (checked on Proxmox VE 9.3). `init` stops when it is off, unless run with
   `--enable-firewall`, which turns it on and sets the incoming policy to

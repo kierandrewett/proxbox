@@ -113,6 +113,22 @@ log "wait for both node services (node B reads the service token init wrote)"
 wait_service "$E2E_URL_A" && wait_service "$E2E_URL_B" && check "both node services answer" ok \
     || check "both node services answer" fail
 
+log "IP set proxbox-nodes holds both nodes' cluster addresses"
+LINK_B="$(echo "getent ahostsv4 \$(hostname) | awk 'NR == 1 {print \$1}'" | value_on "$E2E_ROOT_B")"
+SET="$(echo "pvesh get /cluster/firewall/ipset/proxbox-nodes --output-format json" | value_on "$E2E_ROOT_A")"
+echo "$SET" >> "$LOG"
+for ip in "$LINK_A" "$LINK_B"; do
+    case "$SET" in
+        *"\"$ip\""*) check "IP set proxbox-nodes holds $ip" ok ;;
+        *) check "IP set proxbox-nodes holds $ip" fail ;;
+    esac
+done
+# Node B's service started before init and read the IP set once the settings appeared.
+WARNINGS="$(echo 'journalctl -q -o cat _SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value proxbox)' \
+    | $E2E_ROOT_B 2>>"$LOG" | tee -a "$LOG" | grep -c 'not in firewall IP set')" || true
+[ "$WARNINGS" = 0 ] && check "node B's service finds its addresses in IP set proxbox-nodes" ok \
+    || check "node B's service finds its addresses in IP set proxbox-nodes (warnings: $WARNINGS)" fail
+
 login() { # URL FINGERPRINT NAME
     PROXBOX_TOKEN_SECRET="$SECRET" "$CLI" login "$1" --token-id "$E2E_USER!$TOKEN_NAME" \
         --fingerprint "$2" --name "$3" >>"$LOG" 2>&1

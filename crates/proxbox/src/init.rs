@@ -3,6 +3,7 @@
 //! It uses `pvesh`, which root can run on a node without an API token. Every
 //! step checks what exists first, so running `init` again is safe.
 
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::process::Command;
@@ -282,9 +283,12 @@ fn ensure_network(settings: &Settings, net: &Subnet, dns: Ipv4Addr) -> anyhow::R
     Ok(Network { changed: changed || left_pending, cidr, dns })
 }
 
-/// Creates the two security groups, adds the host group and the IPv6 rule to
-/// the datacenter rules, and checks that the datacenter firewall is on.
+/// Creates the node IP set and the two security groups, adds the host group
+/// and the IPv6 rule to the datacenter rules, and checks that the datacenter
+/// firewall is on.
 fn ensure_firewall(network: &Network, vnet: &str, enable: bool) -> anyhow::Result<()> {
+    // Group `proxbox` refers to the IP set, so the set comes first.
+    ensure_nodes_ipset()?;
     ensure_group(FIREWALL_GROUP, "proxbox boxes: internet only", &firewall::box_rules(&network.dns))?;
     ensure_group(HOST_FIREWALL_GROUP, "proxbox: boxes cannot reach the nodes", &firewall::host_rules(&network.cidr))?;
 
@@ -346,6 +350,72 @@ fn ensure_firewall(network: &Network, vnet: &str, enable: bool) -> anyhow::Resul
     } else {
         "datacenter firewall turned on, incoming policy ACCEPT"
     });
+    Ok(())
+}
+
+/// Creates the IP set of node addresses and adds every IPv4 address it can
+/// find: this node's interfaces, each node's cluster address, and the
+/// addresses in each node's network config. It only adds, so addresses that
+/// an earlier `init` found on another node (such as one from DHCP, which the
+/// network config does not show) stay.
+fn ensure_nodes_ipset() -> anyhow::Result<()> {
+    let name = firewall::NODES_IPSET;
+    if !has_entry(&pvesh(&["get", "/cluster/firewall/ipset"])?, "name", name) {
+        pvesh(&[
+            "create",
+            "/cluster/firewall/ipset",
+            "--name",
+            name,
+            "--comment",
+            "proxbox: boxes cannot reach these",
+        ])?;
+    }
+    let path = format!("/cluster/firewall/ipset/{name}");
+    let listing = pvesh(&["get", &path])?;
+    let existing: Vec<String> = listing
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("cidr").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+
+    let mut found: BTreeMap<Ipv4Addr, String> = BTreeMap::new();
+    let status = pvesh(&["get", "/cluster/status"])?;
+    let nodes =
+        status.as_array().into_iter().flatten().filter(|e| e.get("type").and_then(Value::as_str) == Some("node"));
+    for node in nodes {
+        let Some(node_name) = node.get("name").and_then(Value::as_str) else { continue };
+        let mut add = |ip: Option<&str>| {
+            // Accept `address/prefix` too, in case a field holds CIDR text.
+            let ip = ip.map(|ip| ip.split('/').next().unwrap_or(ip));
+            if let Some(ip) = ip.and_then(|ip| ip.parse::<Ipv4Addr>().ok()).filter(|ip| !ip.is_loopback()) {
+                found.entry(ip).or_insert_with(|| node_name.to_owned());
+            }
+        };
+        add(node.get("ip").and_then(Value::as_str));
+        if node.get("local").and_then(Value::as_u64) == Some(1) {
+            for ip in firewall::local_addresses()? {
+                add(Some(&ip.to_string()));
+            }
+        }
+        match pvesh(&["get", &format!("/nodes/{node_name}/network")]) {
+            Ok(interfaces) => {
+                for interface in interfaces.as_array().into_iter().flatten() {
+                    add(interface.get("address").and_then(Value::as_str));
+                }
+            }
+            Err(e) => println!("!!  cannot read the network config of node {node_name}: {e:#}; run proxbox init there"),
+        }
+    }
+
+    let mut added = 0;
+    for (ip, node_name) in &found {
+        if !firewall::ipset_covers(&existing, *ip) {
+            pvesh(&["create", &path, "--cidr", &ip.to_string(), "--comment", node_name])?;
+            added += 1;
+        }
+    }
+    step(&format!("IP set {name} ({} node addresses found, {added} added)", found.len()));
     Ok(())
 }
 

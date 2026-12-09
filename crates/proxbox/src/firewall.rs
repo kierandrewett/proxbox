@@ -1,14 +1,18 @@
 //! The Proxmox firewall objects that isolate boxes.
 //!
-//! `proxbox init` creates two datacenter security groups and one datacenter
-//! rule:
+//! `proxbox init` creates two datacenter security groups, one IP set and one
+//! datacenter rule:
 //!
 //! - group `proxbox`, which every box gets: outbound IPv4 internet only,
-//!   nothing to private, shared or VPN ranges, so no other box, node or home
-//!   network, and no IPv6 at all;
+//!   nothing to the nodes, private, shared or VPN ranges, so no other box,
+//!   node or home network, and no IPv6 at all;
+//! - IP set `proxbox-nodes`: the IPv4 addresses of every node. A box's
+//!   traffic to another node leaves through NAT with its own node's
+//!   address, so the other node cannot tell it from cluster traffic; only
+//!   the box's own firewall can stop it, and it needs the addresses for
+//!   that, public ones included;
 //! - group `proxbox-host`, referenced from the datacenter rules, so the nodes
-//!   drop IPv4 traffic from the box subnet on every address they have,
-//!   public ones included;
+//!   drop IPv4 traffic from the box subnet on every address they have;
 //! - a datacenter rule that drops IPv6 arriving on the box bridge. Boxes have
 //!   no IPv6 network, but the kernel gives each box and the node's bridge a
 //!   link-local address, and through it a box reached the node's services
@@ -19,7 +23,13 @@
 //! (checked on Proxmox VE 9.3), so the worker refuses to create a box when
 //! it is off.
 
+use std::collections::BTreeSet;
+use std::net::Ipv4Addr;
+
 use serde_json::Value;
+
+/// The cluster IP set that holds every node's IPv4 addresses.
+pub const NODES_IPSET: &str = "proxbox-nodes";
 
 /// Destinations a box may not reach: RFC 1918, shared address space (also
 /// used by Tailscale and other VPNs), IPv4 link-local, and all of IPv6.
@@ -81,7 +91,7 @@ impl Rule {
 }
 
 /// Rules of the `proxbox` group, in order. DNS to the configured server is
-/// allowed first, in case it is a private address.
+/// allowed first, in case it is a private address or a node.
 pub fn box_rules(dns: &str) -> Vec<Rule> {
     let mut rules = Vec::new();
     for proto in ["udp", "tcp"] {
@@ -92,6 +102,7 @@ pub fn box_rules(dns: &str) -> Vec<Rule> {
             ..Rule::new("out", "ACCEPT")
         });
     }
+    rules.push(Rule { dest: Some(format!("+dc/{NODES_IPSET}")), ..Rule::new("out", "DROP") });
     for range in BLOCKED {
         rules.push(Rule { dest: Some(range.to_owned()), ..Rule::new("out", "DROP") });
     }
@@ -147,6 +158,46 @@ pub fn datacenter_enabled(cluster_fw: &str) -> bool {
     enabled
 }
 
+/// The entries of IP set `name` in `cluster.fw` text, without comments.
+/// Proxmox writes a section `[IPSET name] # comment` with one address or
+/// CIDR per line, `!` in front for an exception.
+pub fn ipset_entries(cluster_fw: &str, name: &str) -> Vec<String> {
+    let mut inside = false;
+    let mut entries = Vec::new();
+    for line in cluster_fw.lines() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.starts_with('[') {
+            inside = line.strip_prefix("[IPSET ").and_then(|rest| rest.strip_suffix(']')).map(str::trim) == Some(name);
+        } else if inside && !line.is_empty() {
+            entries.push(line.to_owned());
+        }
+    }
+    entries
+}
+
+/// True when `entries` (addresses or CIDRs, as in an IP set) cover
+/// `address`: one entry covers it and no exception (`!entry`) does, as
+/// Proxmox matches a set.
+pub fn ipset_covers(entries: &[String], address: Ipv4Addr) -> bool {
+    let covers = |entry: &str| {
+        let (net, prefix) = entry.split_once('/').unwrap_or((entry, "32"));
+        let (Ok(net), Ok(prefix)) = (net.parse::<Ipv4Addr>(), prefix.parse::<u32>()) else { return false };
+        let mask = u32::MAX.checked_shl(32 - prefix.min(32)).unwrap_or(0);
+        u32::from(net) & mask == u32::from(address) & mask
+    };
+    let (exceptions, matches): (Vec<&String>, Vec<&String>) = entries.iter().partition(|e| e.starts_with('!'));
+    matches.iter().any(|e| covers(e)) && !exceptions.iter().any(|e| covers(&e[1..]))
+}
+
+/// The IPv4 addresses on this node's interfaces, without loopback.
+pub fn local_addresses() -> anyhow::Result<BTreeSet<Ipv4Addr>> {
+    let interfaces = nix::ifaddrs::getifaddrs()?;
+    Ok(interfaces
+        .filter_map(|interface| interface.address?.as_sockaddr_in().map(|v4| v4.ip()))
+        .filter(|ip| !ip.is_loopback())
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     //! Ways the firewall checks could fail, written before these tests:
@@ -156,7 +207,15 @@ mod tests {
     //! 3. a group whose rules are right but out of order, or with one
     //!    disabled, is taken as correct, so `init` never repairs it;
     //! 4. empty strings that `pvesh` returns for unset fields fail the match,
-    //!    so `init` rewrites the group on every run.
+    //!    so `init` rewrites the group on every run;
+    //! 5. entries of another IP set, or of a set whose name only starts with
+    //!    `proxbox-nodes`, are taken as node addresses, so the service never
+    //!    warns about a missing address;
+    //! 6. a comment after an entry or after the section header breaks the
+    //!    parse, so every address looks missing;
+    //! 7. an exception entry (`!address`) counts as covering the address;
+    //! 8. a CIDR entry that covers an address is not seen as covering it, or
+    //!    a `/0` entry overflows the mask.
 
     use super::*;
     use serde_json::json;
@@ -202,5 +261,25 @@ mod tests {
         assert!(!rules_match(&disabled, &rules));
 
         assert!(!rules_match(&listing(&rules[1..]), &rules));
+    }
+
+    #[test]
+    fn node_ipset_is_read_from_its_own_section() {
+        let fw = "[OPTIONS]\nenable: 1\n\n[IPSET proxbox-nodes] # proxbox: node addresses\n\n\
+                  203.0.113.10 # pve1\n!203.0.113.11\n198.51.100.0/24\n\n\
+                  [IPSET proxbox-nodes-old]\n192.0.2.1\n\n[IPSET other]\n192.0.2.2\n";
+        let entries = ipset_entries(fw, NODES_IPSET);
+        assert_eq!(entries, ["203.0.113.10", "!203.0.113.11", "198.51.100.0/24"]);
+        let covers = |ip: &str| ipset_covers(&entries, ip.parse().expect("address"));
+        assert!(covers("203.0.113.10"));
+        assert!(!covers("203.0.113.11"));
+        assert!(covers("198.51.100.77"));
+        let with_exception = ["198.51.100.0/24".to_owned(), "!198.51.100.7".to_owned()];
+        assert!(!ipset_covers(&with_exception, Ipv4Addr::new(198, 51, 100, 7)));
+        assert!(ipset_covers(&with_exception, Ipv4Addr::new(198, 51, 100, 8)));
+        assert!(!covers("192.0.2.1"));
+        assert!(!covers("192.0.2.2"));
+        assert!(ipset_covers(&["0.0.0.0/0".to_owned()], Ipv4Addr::new(8, 8, 8, 8)));
+        assert!(ipset_entries("[OPTIONS]\nenable: 1\n", NODES_IPSET).is_empty());
     }
 }
