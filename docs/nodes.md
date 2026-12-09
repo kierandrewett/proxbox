@@ -49,7 +49,8 @@ what already exists and fixes what is missing.
 | User `proxbox@pve` and its API token | The only identity that creates and deletes boxes |
 | Role `ProxboxService` | The service token's rights, on the pool, the storages, the box network and the nodes |
 | SDN zone `proxbox`, VNet `proxbr0` | A private box network with NAT and DHCP |
-| Firewall group `proxbox` | Every box gets it: IPv4 internet out, nothing to private, shared, VPN or link-local ranges, no IPv6, nothing in |
+| Firewall group `proxbox` | Every box gets it: IPv4 internet out, nothing to the nodes or to private, shared, VPN or link-local ranges, no IPv6, nothing in |
+| Firewall IP set `proxbox-nodes` | Every node's IPv4 addresses, so boxes cannot reach other nodes, public addresses included |
 | Firewall group `proxbox-host`, as the first datacenter rule | Nodes drop IPv4 traffic from the box network, except DHCP |
 | Datacenter rule on `proxbr0` | Nodes drop IPv6 arriving on the box network |
 | `/etc/pve/priv/proxbox/` | The service token and the settings, shared by every node; only root can read it |
@@ -122,14 +123,20 @@ list in `/etc/pve`. Quotas and the create lock are cluster-wide.
 
 Upgrade with `apt update && apt upgrade` on each node; the service restarts
 with the new version. Then run `proxbox init` again on one node, so the
-cluster gets any new firewall rules. Read the service log with
-`journalctl -u proxbox`.
+cluster gets any new firewall rules, and also on every node that gets an
+address from DHCP: `init` sees those addresses only on their own node. Read
+the service log with `journalctl -u proxbox`.
+
+After you add a node or change a node's addresses, run `proxbox init` on
+that node. If you skip it, the node's service logs at start that its
+addresses are not in IP set `proxbox-nodes`, and boxes on other nodes can
+reach those addresses.
 
 ## Removal
 
 `apt remove proxbox` stops and removes the service on that node. Boxes and
 the cluster-wide setup (pool, roles, service user, network, firewall groups,
-the two proxbox datacenter firewall rules and `/etc/pve/priv/proxbox/`)
-stay, because other nodes may still use them.
+IP set, the two proxbox datacenter firewall rules and
+`/etc/pve/priv/proxbox/`) stay, because other nodes may still use them.
 Delete boxes first with `proxbox sweep` or from the web UI, then remove the
 rest by hand when no node runs proxbox.

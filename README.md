@@ -30,10 +30,9 @@ experiments, and work an AI agent should not do on your own machine.
   ends.
 - **Self-cleaning:** a box is deleted after it has been idle for its lease
   (6 hours by default).
-- **Isolated:** a box reaches the internet, but not its own node, your other
-  boxes or your private networks, and nothing can connect into it. Other
-  nodes are out of reach too when they use private addresses. See [Box
-  network](#box-network).
+- **Isolated:** a box reaches the internet, but not your Proxmox nodes, your
+  other boxes or your private networks, and nothing can connect into it.
+  See [Box network](#box-network).
 - **Whole cluster:** log in to any node and use boxes on every node.
 - **For agents too:** the same operations are MCP tools, over stdio or HTTP.
 
@@ -83,14 +82,18 @@ proxbox init
 ```
 
 `init` creates a `proxbox` pool, roles, a service user, the private box
-network and its firewall rules. It is safe to run again.
+network and its firewall rules. It is safe to run again. If a node gets its
+address from DHCP, run `init` on that node too, so boxes on other nodes
+cannot reach it.
 
 Box isolation needs the datacenter firewall on, which Proxmox has off by
 default. `init` stops and explains if it is off. To let it turn the firewall
-on, run `proxbox init --enable-firewall`. This changes the whole cluster:
-existing firewall rules on other guests start to apply, and if no incoming
-policy is set, `init` sets it to `ACCEPT` so traffic to the nodes is not cut
-off. [Node setup](docs/nodes.md#the-datacenter-firewall) has the details.
+on, run `proxbox init --enable-firewall`.
+
+This changes the whole cluster: existing firewall rules on other guests
+start to apply. If no incoming policy is set, `init` sets it to `ACCEPT`, so
+traffic to the nodes is not cut off. [Node
+setup](docs/nodes.md#the-datacenter-firewall) has the details.
 
 **Expected result:** a list of `ok` lines and `proxbox is set up.`
 
@@ -182,19 +185,29 @@ flowchart LR
 | --- | --- | --- |
 | Public internet (IPv4) | Allowed | Group `proxbox` allows it; the node's NAT sends it out |
 | The DNS server set with `--dns` (default `1.1.1.1`) | Allowed | The first rules of group `proxbox`, so a private DNS server works too |
-| `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`: your LAN, other nodes' private addresses, other boxes | Dropped | Group `proxbox` |
+| `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`: your LAN, other boxes | Dropped | Group `proxbox` |
 | `100.64.0.0/10` (Tailscale), `169.254.0.0/16` | Dropped | Group `proxbox` |
 | Any IPv6 address | Dropped | Group `proxbox`, and a datacenter rule that drops IPv6 arriving on `proxbr0` |
 | The node it runs on, at any IPv4 address | Dropped, except DHCP | Group `proxbox-host`, the first datacenter rule |
+| Other nodes, at any IPv4 address in IP set `proxbox-nodes`, public ones included | Dropped | Group `proxbox` |
 | From anywhere into a box | Dropped | Each box's firewall has incoming policy `DROP`; NAT alone does not do this |
 
 Boxes get IPv4 only. They have no IPv6 network, but the kernel still gives
 each box a link-local `fe80::` address, so the firewall drops IPv6 too.
 
-One limit: if your nodes have public IPv4 addresses, a box can reach the
-other nodes at those addresses. NAT gives its traffic its own node's
-address, and the rules do not list public addresses. Nodes on a private LAN
-(the usual setup) are not affected.
+A box's traffic to another node leaves through NAT with its own node's
+address, so the other node cannot tell it from normal cluster traffic. Only
+the box's own firewall can stop it, so IP set `proxbox-nodes` lists the
+addresses of every node.
+
+`init` fills the set with each node's cluster address, the addresses in each
+node's network config, and every address on the node where it runs. It only
+adds. Addresses from DHCP are not in the network config, so `init` finds
+them only on their own node.
+
+When a node's address is not in the set, that node's service logs a warning
+at start (`journalctl -u proxbox`). Run `proxbox init` on a node after you
+add it or change its addresses.
 
 ### What `init` sets up
 
@@ -202,8 +215,9 @@ address, and the rules do not list public addresses. Nodes on a private LAN
   `proxbr0`. SDN config is cluster-wide, so every node gets the network.
 - Subnet `10.248.0.0/24` with gateway `10.248.0.1`, source NAT (SNAT), a DHCP
   range and the DNS server for boxes. `init` then applies the SDN config.
-- Firewall groups `proxbox` (for boxes) and `proxbox-host` (for the nodes),
-  and the datacenter rule that drops IPv6 arriving on `proxbr0`.
+- IP set `proxbox-nodes`, firewall groups `proxbox` (for boxes) and
+  `proxbox-host` (for the nodes), and the datacenter rule that drops IPv6
+  arriving on `proxbr0`.
 - On every box it creates, the service puts the network card on `proxbr0`
   with DHCP, and turns on the box firewall with group `proxbox`, both
   policies `DROP` and the MAC address filter.
