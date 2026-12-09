@@ -15,8 +15,8 @@
 # files in TEST_NODE_DIR (node 1) or TEST_NODE_DIR-N, and gets the address
 # 192.168.77.1N on a link the nodes on this host share, for the cluster.
 #
-# Needs on the host: /dev/kvm, qemu-system-x86, qemu-utils, cloud-image-utils,
-# openssh-client, curl.
+# Needs on the host: /dev/kvm, qemu-system-x86, qemu-utils, cloud-image-utils
+# (or genisoimage), openssh-client, curl.
 # Host ports, bound to 127.0.0.1, for node N: ssh 2221+N, Proxmox API
 # 8006+100(N-1), proxbox 8009+100(N-1). Node 1: 2222, 8006, 8009.
 set -euo pipefail
@@ -111,7 +111,13 @@ users:
     ssh_authorized_keys:
       - $(cat "$KEY.pub")
 EOF
-    cloud-localds "$DIR/seed.iso" "$DIR/user-data"
+    if command -v cloud-localds >/dev/null; then
+        cloud-localds "$DIR/seed.iso" "$DIR/user-data"
+    else
+        # Hosts without cloud-image-utils (Fedora): the same NoCloud seed.
+        printf 'instance-id: %s\nlocal-hostname: %s\n' "$NODE_NAME-$(date +%s)" "$NODE_NAME" > "$DIR/meta-data"
+        genisoimage -quiet -output "$DIR/seed.iso" -volid cidata -joliet -rock "$DIR/user-data" "$DIR/meta-data"
+    fi
     log "booting Debian 13"
     boot
     wait_ssh
