@@ -247,34 +247,64 @@ Replace `BOX` with a box ID or name.
 | Make a box on a given node | `proxbox create --node pve2` |
 | Keep a box for 30 minutes, 2 hours or 3 days of idle time | `proxbox create --ttl 30m` / `2h` / `3d` |
 | Keep a box until you delete it | `proxbox create --keep` |
-| List your boxes | `proxbox list` |
+| Label a box, give it a default user | `proxbox create --label project=web --user dev` |
+| List your boxes, or those with a label | `proxbox list [--label project=web]` |
+| See your quota use and the nodes | `proxbox info` |
 | Run a command | `proxbox exec BOX COMMAND [ARGS...]` |
+| Run it in a directory, with variables | `proxbox exec -w /src -e RUST_LOG=debug BOX cargo test` |
 | Open a shell in a box | `proxbox shell BOX` |
 | Run an interactive program, such as `top` or `vim` | `proxbox exec -it BOX top` |
 | Run as another user, with a time limit | `proxbox exec BOX --user nobody --timeout 60 COMMAND` |
-| Copy a file into a box | `proxbox push BOX ./file /path/in/box` |
-| Copy a file out of a box | `proxbox pull BOX /path/in/box ./file` |
+| Start a long command in the background | `proxbox exec -d BOX make` (prints a job ID) |
+| List, follow and stop background jobs | `proxbox jobs BOX`, `proxbox logs -f BOX JOB`, `proxbox kill BOX JOB` |
+| Copy a file or a directory into a box | `proxbox push [-r] BOX ./src /path/in/box` |
+| Copy a file or a directory out of a box | `proxbox pull [-r] BOX /path/in/box ./dest` |
+| Change CPU and memory, grow the disk | `proxbox resize BOX --cpu 4 --mem 8 --disk 40` |
+| Snapshot a box, roll it back | `proxbox snapshot create BOX before`, `proxbox snapshot rollback BOX before` |
+| Copy a box into a new one | `proxbox clone BOX [--snapshot before] [--name N]` |
 | Delete a box | `proxbox delete BOX` |
-| Delete all your boxes | `proxbox sweep` |
+| Delete all your boxes, or those with a label | `proxbox sweep [--label project=web]` |
 | Serve the tools to an MCP client | `proxbox mcp` (stdio) or `proxbox mcp --listen ADDR` (HTTP) |
 
-Add `--json` to `create`, `list` and `sweep` for output a script can read.
-Data goes to standard output; messages go to standard error.
+Add `--json` to `create`, `list`, `info`, `jobs`, `clone`, `snapshot list`
+and `sweep` for output a script can read. Data goes to standard output;
+messages go to standard error.
 
-At a terminal, proxbox shows colour, a spinner with the elapsed time, and
-transfer progress. Set `NO_COLOR=1` to turn colour off. When standard
-output is not a terminal, `create` prints the new box ID there and `sweep`
-the deleted IDs, so `ID=$(proxbox create)` works.
+At a terminal, proxbox shows colour, a spinner with the elapsed time, the
+step under way (such as pulling an image) and transfer progress. Set
+`NO_COLOR=1` to turn colour off. When standard output is not a terminal,
+`create` and `clone` print the new box ID there, `exec -d` the job ID and
+`sweep` the deleted IDs, so `ID=$(proxbox create)` works.
 
 ### Leases
 
 - `create`, `exec`, `push` and `pull` each restart a box's lease.
-- A running `exec` keeps the box alive.
-- Processes you leave running in the box do not count. For a background
-  job, use `--keep` or a longer `--ttl`.
+- A running `exec` or background job keeps the box alive.
+- Processes you start yourself and leave running in the box do not count;
+  start them with `exec -d` instead, or use `--keep` or a longer `--ttl`.
 - `list` shows the idle time left.
-- `sweep` deletes every box of your token. It asks first at a terminal;
-  `--yes` skips the question.
+- `sweep` deletes every box of your token, or with `--label` only the boxes
+  with those labels. It asks first at a terminal; `--yes` skips the question.
+  Several people or agents can share one token, so prefer labels.
+
+### Background jobs
+
+`exec -d` starts the command and returns its job ID at once. The box's node
+keeps the last 8 MiB of its standard output and of its standard error;
+`logs` prints them, and `logs -f` follows the job to its end and exits with
+its exit code. `kill` sends SIGTERM to the job's processes, then SIGKILL 2
+seconds later. The node forgets a finished job after an hour. A restart of
+the node's service ends the output a job keeps; the command itself may go on
+in the box.
+
+### Snapshots, clones and resizing
+
+Snapshots and clones of running boxes need storage that can take snapshots,
+such as LVM-thin (`local-lvm`) or ZFS; on directory storage they fail.
+A rollback restarts the box, so its running commands and jobs end. A clone
+is a full copy on the same node and counts against your quota like any new
+box. `resize` changes CPU and memory at once; disks only grow. The node needs
+the clone and snapshot privileges that `proxbox init` from 0.7 grants.
 
 ### Commands and files
 
@@ -335,16 +365,31 @@ Proxmox certificate. Quotas count your boxes on every node.
 
 An agent gets the same operations as [MCP](https://modelcontextprotocol.io)
 tools. It can do exactly what its Proxmox token can do through the CLI.
+Every tool declares the shape of what it returns (`outputSchema`) and answers
+with structured content and the same JSON as text.
 
 | Tool | Does |
 | --- | --- |
-| `create_box` | Makes a box and waits until it runs. Optional `request_id` makes retries safe. |
-| `list_boxes` | Lists the token's boxes on every node. |
-| `exec` | Runs a command (`argv`, optional `stdin`, `user`, `timeout_secs`). Returns the exit code, standard output and standard error, keeping the first 1 MiB of each. |
+| `info` | The token, its quota and use, the largest box allowed, the nodes' free memory and CPU load, and what boxes cannot do. |
+| `create_box` | Makes a box and waits until it runs (`labels`, `user` for a default user). Optional `request_id` makes retries safe; after 45 seconds the call stops and asks for a retry with that ID, so a gateway's time limit never loses a box. |
+| `list_boxes` | Lists the token's boxes on every node, optionally by `labels`, as `{boxes}` with CPU, memory, disk and labels. |
+| `exec` | Runs `argv`, or `command` as a shell line (`stdin`, `user`, `cwd`, `env`, `timeout_secs`). Waits up to `wait_secs` (45 by default); a command still running then goes on as a job. Keeps 1 MiB of each output stream. |
+| `job_output`, `list_jobs`, `kill_job` | Read a job's output from an offset (waiting up to 30 seconds for more), list a box's jobs, stop one. |
 | `push_file` | Writes a file from text or base64 (`user`, `parents`, `mode`). Up to 16 MiB a call; larger files go in parts (`upload`, `offset`, `last`, `file_sha256`). `extract` unpacks a tar, tar.gz or tar.xz into a directory. |
 | `pull_file` | Reads a file as UTF-8 text or base64 (`encoding`). Up to 16 MiB a call; larger files in ranges (`offset`, `length`, `eof`). `archive` returns a directory as a tar, tar.gz or tar.xz. |
+| `resize_box` | Changes CPU and memory, grows the disk. |
+| `clone_box` | Makes a new box with a copy of a box's disk, now or at a snapshot. |
+| `snapshot_box`, `list_snapshots`, `rollback_box`, `delete_snapshot` | Snapshots of a box. |
 | `delete_box` | Deletes a box. |
-| `sweep_boxes` | Deletes every box of the token; needs `confirm: true`. |
+| `sweep_boxes` | Deletes every box of the token, or those with `labels`; needs `confirm: true`. |
+
+Many gateways stop a tool call after about 60 seconds. `exec` and
+`create_box` return before that; long commands go on as jobs.
+
+To leave a tool out, such as `sweep_boxes` when several agents share one
+token, start the server with `proxbox mcp --disable-tool sweep_boxes`, or
+for `/mcp` on the nodes set `mcp_disabled_tools = ["sweep_boxes"]` in
+`/etc/pve/priv/proxbox/config.toml`.
 
 ### Local agents: stdio
 
@@ -431,6 +476,18 @@ proxbox push "$ID" ./ci.sh /root/
 proxbox exec "$ID" sh /root/ci.sh
 ```
 
+## Upgrading to 0.7
+
+- Install the package on every node, then run `proxbox init` once. It adds
+  `VM.Clone`, `VM.Snapshot` and `VM.Snapshot.Rollback` to the service role;
+  without them `clone` and `snapshot` fail with a Proxmox permission error.
+- Upgrade every node before you use labels or `create --user`. A 0.6 node
+  that renews a box's lease writes its description again without them.
+- A quota answer is now `429` with `"code": "quota"`, not `403`.
+- MCP results changed shape: `list_boxes` returns `{"boxes": [...]}`;
+  `pull_file` returns `{"encoding", "content", ...}`; `exec` returns
+  `exit_code`, `stdout`, `stderr` and, for a command still running, a `job`.
+
 ## Troubleshooting
 
 | Problem | Next step |
@@ -438,7 +495,9 @@ proxbox exec "$ID" sh /root/ci.sh
 | `the node certificate is ..., not the expected ...` | The node has a new certificate (renewal or `pvecm updatecerts`). Check it in the web UI, then run `proxbox login` again. |
 | `token ... lacks VM.Audit, VM.Console, Pool.Audit on /pool/proxbox` | Grant the role: `pveum acl modify /pool/proxbox --roles ProxboxUser --tokens 'USER@REALM!NAME'`. |
 | `Proxmox rejected the API token` | Check the full token ID and the secret; tokens made with `--privsep 1` need their own ACL entry. |
-| `... has 10 boxes; the limit is 10` | Delete a box or ask the admin to raise `max_boxes_per_token`. |
+| `... has 10 boxes; the limit is 10` (HTTP 429) | Delete a box or ask the admin to raise `max_boxes_per_token`. |
+| `clone` or `snapshot`: `Permission check failed (... VM.Clone)` or `VM.Snapshot` | The service role is from before 0.7: run `proxbox init` on any node. |
+| `snapshot feature is not available` | The box's storage cannot snapshot (a directory or plain LVM). Use LVM-thin or ZFS for `--rootfs-storage`. |
 | `the datacenter firewall is off` | The admin turns it on, or runs `proxbox init --enable-firewall`. |
 | A box has no internet | On every node: `sysctl net.ipv4.ip_forward` must be `1`. |
 | `/mcp` answers `403 Forbidden` | The host name is not the node's own: add it to `mcp_allowed_hosts`. |

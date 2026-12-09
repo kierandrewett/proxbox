@@ -1,10 +1,14 @@
 # Spec: proxbox
 
-Status: phases 1 to 5 are released, latest 0.5.0 (install, `init`, `login`,
+Status: phases 1 to 5 are released, latest 0.7.0 (install, `init`, `login`,
 `create`, `list`, `delete`, `exec`, `push`, `pull`, leases, reaper, `sweep`,
 quotas, firewall groups, forwarding between nodes, placement, quotas across a
-cluster, MCP at `/mcp`, `proxbox mcp` and `proxbox mcp --listen`). Phase 6
-is partly built: `exec -t` and `shell` without reattach, for 0.6.0.
+cluster, MCP at `/mcp`, `proxbox mcp` and `proxbox mcp --listen`, `exec -t`
+and `shell` without reattach). 0.7.0 adds what a review of agents' first
+MCP use asked for: file transfer in the box's namespaces with users,
+directories, archives and files of any size; background jobs; `cwd` and
+`env` for exec; labels; `info`; resize, clone and snapshots; create steps;
+structured MCP output.
 
 ## Objective
 
@@ -14,14 +18,20 @@ VE nodes, through a small, script-friendly command surface:
 ```text
 proxbox login URL
 proxbox create [--name N] [--cpu 2] [--mem 4] [--disk 12] [--image IMAGE] [--node NODE] [--ttl 6h | --keep]
-proxbox exec ID [-it] [--user U] [--timeout S] [--] COMMAND...
-proxbox push ID LOCAL REMOTE
-proxbox pull ID REMOTE LOCAL
+               [--label K=V]... [--user U] [--request-id ID]
+proxbox exec ID [-it | -d] [--user U] [--timeout S] [-w DIR] [-e K=V]... [--] COMMAND...
+proxbox jobs ID | logs [-f] ID JOB | kill ID JOB
+proxbox push ID [-r | --extract] [--user U] [-p] [--mode M] LOCAL REMOTE
+proxbox pull ID [-r] [--user U] REMOTE LOCAL
 proxbox shell ID [--user U]
+proxbox resize ID [--cpu N] [--mem GB] [--disk GB]
+proxbox clone ID [--snapshot S] [--name N]
+proxbox snapshot list|create|rollback|delete ID [NAME]
 proxbox delete ID
-proxbox list
-proxbox sweep
-proxbox mcp [--listen ADDR]
+proxbox list [--label K=V]...
+proxbox sweep [--label K=V]...
+proxbox info
+proxbox mcp [--listen ADDR] [--disable-tool TOOL]...
 ```
 
 The same operations are MCP tools, so an AI agent with no local machine can use
@@ -49,8 +59,9 @@ are reaped, and an AI agent can do the same through MCP.
 
 ## Non-goals
 
-- Saved environments, clone, or snapshot management. Reusable environments are
-  OCI images built from Dockerfiles in CI.
+- Saved environments built inside proxbox. Reusable environments are OCI
+  images built from Dockerfiles in CI; within one cluster, `clone` and
+  snapshots copy a box that is already set up.
 - Ansible recipes, desktops, VNC, port forwarding.
 - Federation across separate Proxmox clusters. The CLI keeps one named context
   (URL and token) per cluster and `--context` selects one.
@@ -139,7 +150,9 @@ The container's own Proxmox config is the only state:
 
 - tag `proxbox`, and membership of the `proxbox` pool;
 - one line in the description, `proxbox: {...}`, holding the owner (token ID),
-  request ID, image, lease expiry and keep flag.
+  request ID, image, lease expiry, keep flag, and since 0.7 the labels and
+  the default user. A node before 0.7 that rewrites the line (a lease
+  renewal) drops the two new fields, so upgrade every node of a cluster.
 
 Only the service writes these fields; users have no privilege to edit them.
 Proxmox replicates container configs across the cluster, so every node sees
@@ -149,9 +162,10 @@ continues from its current state.
 
 ### Box creation
 
-1. The front picks a node: `--node`, else the online node with the most free
-   memory from the cluster resource list, the local node winning a tie. A
-   create for another node goes to that node.
+1. The front picks a node: `--node`, else the online node with the highest
+   free memory times idle CPU share (`mem_free * (1 - cpu_load)`, the load
+   capped at 0.95) from the cluster resource list, the local node winning a
+   tie. A create for another node goes to that node.
 2. Ensures the image is cached on that node with Proxmox `oci-registry-pull`.
 3. The worker creates the container with the service token, in the `proxbox`
    pool on the proxbox network, with caps and description, untagged and
@@ -160,15 +174,45 @@ continues from its current state.
 4. Starts it and waits for Proxmox to report it running. If tagging or
    starting fails, the worker removes the container.
 
+A client that sends `Accept: application/x-ndjson` gets one JSON line per
+step (the image, then the create) and then the box or the error; the front
+asks the worker for the image step on its own so it can report it. The work
+goes on if the client leaves, so a retry with the same request ID finds the
+box. The MCP `create_box` gives up after 45 seconds with a message to call
+again with that request ID, below the 60 seconds many gateways allow a call.
+
 Status and name always come from the container (`status/current` and its
 config). `/cluster/resources` is a cache refreshed every few seconds and is
 used only to find boxes.
 
+**Resize** sets `cores` and `memory` (memory checked against the quota under
+the create lock) and grows the root disk with Proxmox `resize`; disks never
+shrink. A running box sees the new CPU count within about 10 seconds:
+Proxmox's `pvestatd` sets its CPU set from `cores` on that cycle. **Clone**
+is a full Proxmox clone on the same node, of the box now or of one of its
+snapshots, with a new box ID and metadata; it takes a VMID reservation and
+counts against the quota like a create. Proxmox makes a full clone of a
+running container only from a snapshot, so a clone of a running box takes a
+snapshot `proxbox-clone-VMID` and deletes it after; if the clone's outcome
+is unknown (a timeout, a 5xx answer) the snapshot stays, as the clone may
+still read it. A reservation goes before it expires only when Proxmox
+refused (a failed task or a 4xx answer) and the VMID is free. **Snapshots**
+are Proxmox container snapshots; a rollback stops the box, restores it,
+starts it and gives it a full lease, because the restored description holds
+an old one. Clones of running boxes and snapshots need storage that can
+snapshot (LVM-thin, ZFS). The service role has `VM.Clone`, `VM.Snapshot` and
+`VM.Snapshot.Rollback` from 0.7; `init` adds them.
+
 ### Exec, files and shell
 
 - **exec:** the worker starts `lxc-attach -n VMID --clear-env --uid U --gid G
-  -v HOME=.. -v USER=.. -v LOGNAME=.. -v TERM=.. -- ARGV...`, with
-  `TERM=dumb` unless the client asks for a terminal. LXC applies
+  -v HOME=.. -v USER=.. -v LOGNAME=.. -v TERM=.. [-v NAME=VALUE ...] --
+  ARGV...`, with `TERM=dumb` unless the client asks for a terminal, and the
+  request's `env` as further `-v` options. `lxc-attach` has no working
+  directory option, so with `cwd` the argv is `/bin/sh -c 'cd "$1" || exit
+  125; shift; exec "$@"' proxbox-cwd DIR ARGV...`: the directory and the
+  command are arguments, never part of the script. The user is the
+  request's, else the box's default user, else root. LXC applies
   the container's AppArmor profile, seccomp filter, cgroup and capability
   limits, as it does for `pct exec`; proxbox does not reimplement them.
   `--clear-env` keeps the image's configured environment, PATH included.
@@ -176,6 +220,17 @@ used only to find boxes.
   them to the worker with `SCM_RIGHTS` over a second, `SOCK_SEQPACKET`,
   socketpair, so output never passes through the worker. Output and the
   exit code stream back over WebSocket.
+- **jobs:** `POST /api/v1/boxes/{key}/jobs` starts an exec whose pipes the
+  front of the box's node reads into memory instead of a WebSocket, and
+  answers at once with the job. Each stream keeps its last 8 MiB; a read
+  (`GET .../jobs/{job}?stdout_offset=&stderr_offset=&wait=`) returns at most
+  1 MiB of each from offsets counted from the start of the stream, waits up
+  to 30 seconds for something new, and says where each stream ends. A kill
+  cancels the worker request, which stops the process group as below. Jobs
+  live in the front: a service restart loses them and their output, and the
+  command may go on in the box. Each token may hold 64 jobs per node; a
+  finished job is forgotten an hour after it ended. The MCP `exec` runs every
+  command as a job and waits up to `wait_secs` (45 by default) for it.
 - **stopping an exec:** signals to `lxc-attach` do not reach the command in
   the box (checked on Proxmox VE 9.3: it keeps running after `lxc-attach`
   dies). `lxc-attach` therefore starts in a new process group, which the
@@ -243,9 +298,9 @@ stateDiagram-v2
 ```
 
 - **Activity** is a lease. Every `create`, `exec`, `push`, `pull` and `shell`
-  call renews it; a running `exec` or attached `shell` holds it open. Processes
-  inside the box do not count; a detached job keeps its box only with `--keep`
-  or `--ttl`.
+  call renews it; a running `exec`, background job or attached `shell` holds
+  it open. Processes started in the box by other means do not count; they
+  keep their box only with `--keep` or `--ttl`.
 - Lease writes to the container description happen only when they move the
   lease end by at least a minute, so a busy box causes at most one write a
   minute. The worker also keeps the last use of each box, and its running
@@ -298,7 +353,8 @@ stateDiagram-v2
   `--enable-firewall`, which turns it on and sets the incoming policy to
   ACCEPT when none is set, so traffic to the nodes is filtered as before. The
   worker refuses to create a box while it is off.
-- Each token sees only its own boxes. Quotas per token: box count (default
+- Each token sees only its own boxes, and can find some of them by label.
+  Quotas per token: box count (default
   10) and total memory (default 64 GB), in the cluster settings, counted over
   the whole cluster. A create takes the cluster lock `proxbox-create` in
   `/etc/pve/priv/lock`, as Proxmox's own `cfs_lock` does: `mkdir` there is
@@ -316,16 +372,26 @@ stateDiagram-v2
 
 - Client to node: HTTPS JSON; `exec`, `shell`, `push` and `pull` stream over
   WebSocket.
-- MCP: tools `create_box`, `list_boxes`, `exec`, `push_file`, `pull_file`,
-  `delete_box` and `sweep_boxes`, built on the same client as the CLI.
-  `proxbox mcp` serves them over stdio with a saved context. Every node
+- MCP: tools `info`, `create_box`, `list_boxes`, `exec`, `job_output`,
+  `list_jobs`, `kill_job`, `push_file`, `pull_file`, `resize_box`,
+  `clone_box`, `list_snapshots`, `snapshot_box`, `rollback_box`,
+  `delete_snapshot`, `delete_box` and `sweep_boxes`, built on the same client
+  as the CLI. Each declares an output schema and answers with structured
+  content and the same JSON as text; lists come wrapped in an object
+  (`{boxes}`, `{jobs}`, `{snapshots}`) because structured content must be
+  one. `proxbox mcp` serves them over stdio with a saved context. Every node
   serves them at `/mcp` over Streamable HTTP, stateless, so a gateway may
   send any call to any node. The front checks the caller's token first; each
   tool then calls the node's own API over loopback with that token, so the
   tools have exactly the token's rights and reach boxes on every node through
   normal forwarding. `exec` keeps 1 MiB of each output stream and counts the
   rest; a file call moves up to 16 MiB as text or base64, with parts and
-  ranges for larger files.
+  ranges for larger files. `proxbox mcp --disable-tool` and the cluster
+  setting `mcp_disabled_tools` leave tools out.
+- Errors: every error body has `error`, the message, and since 0.7 `code`:
+  `invalid` (400), `unauthorized` (401), `forbidden` (403), `not_found`
+  (404), `conflict` (409), `quota` (429, a quota reached) or `failed`. Before
+  0.7 a quota answer was 403.
 - `/mcp` keeps rmcp's `Host` check against DNS rebinding. It answers to the
   node name, the addresses on the node's interfaces, the names `/etc/hosts`
   gives those addresses, loopback, and `mcp_allowed_hosts` from the cluster
