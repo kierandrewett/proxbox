@@ -81,7 +81,7 @@ pub fn run(args: &InitArgs) -> anyhow::Result<()> {
     if network.changed {
         apply_sdn()?;
     }
-    ensure_firewall(&network, args.enable_firewall)?;
+    ensure_firewall(&network, &settings.vnet, args.enable_firewall)?;
 
     std::fs::create_dir_all(paths::CLUSTER_DIR).with_context(|| format!("cannot create {}", paths::CLUSTER_DIR))?;
     std::fs::write(paths::CLUSTER_CONFIG, settings.to_toml())
@@ -282,12 +282,14 @@ fn ensure_network(settings: &Settings, net: &Subnet, dns: Ipv4Addr) -> anyhow::R
     Ok(Network { changed: changed || left_pending, cidr, dns })
 }
 
-/// Creates the two security groups, references the host group from the
-/// datacenter rules, and checks that the datacenter firewall is on.
-fn ensure_firewall(network: &Network, enable: bool) -> anyhow::Result<()> {
+/// Creates the two security groups, adds the host group and the IPv6 rule to
+/// the datacenter rules, and checks that the datacenter firewall is on.
+fn ensure_firewall(network: &Network, vnet: &str, enable: bool) -> anyhow::Result<()> {
     ensure_group(FIREWALL_GROUP, "proxbox boxes: internet only", &firewall::box_rules(&network.dns))?;
     ensure_group(HOST_FIREWALL_GROUP, "proxbox: boxes cannot reach the nodes", &firewall::host_rules(&network.cidr))?;
 
+    // Proxmox puts a new rule first, so no datacenter rule an admin added
+    // earlier accepts the traffic before these.
     let rules = pvesh(&["get", "/cluster/firewall/rules"])?;
     let referenced = rules.as_array().is_some_and(|items| {
         items.iter().any(|r| {
@@ -296,8 +298,6 @@ fn ensure_firewall(network: &Network, enable: bool) -> anyhow::Result<()> {
         })
     });
     if !referenced {
-        // Proxmox puts a new rule first, so no datacenter rule an admin
-        // added earlier accepts the traffic before it.
         pvesh(&[
             "create",
             "/cluster/firewall/rules",
@@ -312,6 +312,13 @@ fn ensure_firewall(network: &Network, enable: bool) -> anyhow::Result<()> {
         ])?;
     }
     step(&format!("datacenter firewall rule for group {HOST_FIREWALL_GROUP}"));
+    let ipv6 = firewall::host_ipv6_rule(vnet);
+    if !firewall::has_rule(&rules, &ipv6) {
+        let mut args = ipv6.create_args("/cluster/firewall/rules");
+        args.extend(["--comment".to_owned(), "proxbox: no IPv6 from boxes to the nodes".to_owned()]);
+        pvesh(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
+    }
+    step(&format!("datacenter firewall rule: drop IPv6 arriving on {vnet}"));
 
     let options = pvesh(&["get", "/cluster/firewall/options"])?;
     let on = options.get("enable").is_some_and(|e| e.as_u64() == Some(1) || e.as_str() == Some("1"));

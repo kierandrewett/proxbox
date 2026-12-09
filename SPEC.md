@@ -233,15 +233,25 @@ stateDiagram-v2
   `net.ipv4.ip_forward=1` on every node; SDN turns forwarding on for the box
   bridge only (checked on Proxmox VE 9.3), so `init` refuses to run without
   it and the service logs a warning at start.
-- A datacenter firewall security group `proxbox` allows outbound internet and
-  blocks private, shared (`100.64.0.0/10`, used by Tailscale), link-local and
-  IPv6 unique local ranges, so the nodes' private addresses, other boxes and
-  home or VPN networks are out of reach. DNS to the configured server is
-  allowed first. Every box gets the group at creation, with incoming and
-  outgoing policy DROP, so nothing reaches a box from outside.
+- A datacenter firewall security group `proxbox` allows outbound IPv4
+  internet and blocks private, shared (`100.64.0.0/10`, used by Tailscale)
+  and link-local IPv4 ranges and all of IPv6, so the nodes' private
+  addresses, other boxes and home or VPN networks are out of reach. DNS to
+  the configured server is allowed first. Every box gets the group at
+  creation, with incoming and outgoing policy DROP, so nothing reaches a box
+  from outside.
 - A second group, `proxbox-host`, is the first datacenter rule. It makes
-  every node drop traffic from the box subnet except DHCP, so a node's public
-  addresses are out of reach too.
+  every node drop IPv4 traffic from the box subnet except DHCP, so a node's
+  public addresses are out of reach too.
+- Boxes have no IPv6 network, but the kernel gives each box and the node's
+  bridge a link-local address. Through it a box reached the node's SSH, web
+  UI and proxbox ports (checked on Proxmox VE 9.3). Group `proxbox` drops
+  all IPv6 from boxes.
+- A datacenter rule drops IPv6 arriving on the box bridge (`iface` = the
+  VNet, source `::/0`). Group rules cannot name an interface.
+- Limit: a box reaches another node's public address through NAT with its
+  own node's address, so the rules above do not stop it. Clusters whose
+  nodes have only private addresses are not affected.
 - Proxmox applies guest firewall rules only while the datacenter firewall is
   on (checked on Proxmox VE 9.3). `init` stops when it is off, unless run with
   `--enable-firewall`, which turns it on and sets the incoming policy to

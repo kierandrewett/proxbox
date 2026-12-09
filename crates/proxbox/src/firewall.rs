@@ -1,12 +1,19 @@
 //! The Proxmox firewall objects that isolate boxes.
 //!
-//! `proxbox init` creates two datacenter security groups:
+//! `proxbox init` creates two datacenter security groups and one datacenter
+//! rule:
 //!
-//! - `proxbox`, which every box gets: outbound internet only, nothing to
-//!   private, shared or VPN ranges, so no other box, node or home network;
-//! - `proxbox-host`, referenced from the datacenter rules, so the nodes drop
-//!   traffic from the box subnet on every address they have, public ones
-//!   included.
+//! - group `proxbox`, which every box gets: outbound IPv4 internet only,
+//!   nothing to private, shared or VPN ranges, so no other box, node or home
+//!   network, and no IPv6 at all;
+//! - group `proxbox-host`, referenced from the datacenter rules, so the nodes
+//!   drop IPv4 traffic from the box subnet on every address they have,
+//!   public ones included;
+//! - a datacenter rule that drops IPv6 arriving on the box bridge. Boxes have
+//!   no IPv6 network, but the kernel gives each box and the node's bridge a
+//!   link-local address, and through it a box reached the node's services
+//!   (checked on Proxmox VE 9.3). Group rules cannot name an interface, so
+//!   this one is a datacenter rule.
 //!
 //! Proxmox applies guest rules only while the datacenter firewall is on
 //! (checked on Proxmox VE 9.3), so the worker refuses to create a box when
@@ -14,10 +21,9 @@
 
 use serde_json::Value;
 
-/// Ranges a box may not reach: RFC 1918, shared address space (also used
-/// by Tailscale and other VPNs), link-local, and IPv6 unique local.
-const BLOCKED: [&str; 6] =
-    ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "fc00::/7"];
+/// Destinations a box may not reach: RFC 1918, shared address space (also
+/// used by Tailscale and other VPNs), IPv4 link-local, and all of IPv6.
+const BLOCKED: [&str; 6] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "::/0"];
 
 /// One firewall rule, in the fields `pvesh` takes and returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,11 +34,12 @@ pub struct Rule {
     pub dport: Option<&'static str>,
     pub source: Option<String>,
     pub dest: Option<String>,
+    pub iface: Option<String>,
 }
 
 impl Rule {
     fn new(direction: &'static str, action: &'static str) -> Self {
-        Self { direction, action, proto: None, dport: None, source: None, dest: None }
+        Self { direction, action, proto: None, dport: None, source: None, dest: None, iface: None }
     }
 
     /// `pvesh create` arguments that add this rule under `path`. Proxmox
@@ -44,7 +51,11 @@ impl Rule {
                 .map(str::to_owned)
                 .into();
         let optional = [("--proto", self.proto.map(str::to_owned)), ("--dport", self.dport.map(str::to_owned))];
-        let optional = optional.into_iter().chain([("--source", self.source.clone()), ("--dest", self.dest.clone())]);
+        let optional = optional.into_iter().chain([
+            ("--source", self.source.clone()),
+            ("--dest", self.dest.clone()),
+            ("--iface", self.iface.clone()),
+        ]);
         for (flag, value) in optional {
             if let Some(value) = value {
                 args.extend([flag.to_owned(), value]);
@@ -65,6 +76,7 @@ impl Rule {
             && field("dport") == self.dport
             && field("source") == self.source.as_deref()
             && field("dest") == self.dest.as_deref()
+            && field("iface") == self.iface.as_deref()
     }
 }
 
@@ -94,6 +106,19 @@ pub fn host_rules(subnet: &str) -> Vec<Rule> {
         Rule { proto: Some("udp"), dport: Some("67"), source: Some(subnet.to_owned()), ..Rule::new("in", "ACCEPT") },
         Rule { source: Some(subnet.to_owned()), ..Rule::new("in", "DROP") },
     ]
+}
+
+/// The datacenter rule that makes the nodes drop all IPv6 arriving on the
+/// box bridge `vnet`. Source `::/0` limits it to IPv6, so box DHCP, which
+/// the `proxbox-host` group handles, is not affected.
+pub fn host_ipv6_rule(vnet: &str) -> Rule {
+    Rule { source: Some("::/0".to_owned()), iface: Some(vnet.to_owned()), ..Rule::new("in", "DROP") }
+}
+
+/// True when `listing`, rules as `pvesh get` lists them, holds `rule`
+/// enabled at any position.
+pub fn has_rule(listing: &Value, rule: &Rule) -> bool {
+    listing.as_array().is_some_and(|items| items.iter().any(|entry| rule.is(entry)))
 }
 
 /// True when `listing`, the rules of a group as `pvesh get` lists them, is

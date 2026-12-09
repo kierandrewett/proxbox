@@ -95,7 +95,10 @@ EOF
 log "node certificate $FINGERPRINT"
 GATEWAY="$(echo "ip -4 -br addr show proxbr0 | awk '{print \$3}' | cut -d/ -f1" | $E2E_ROOT 2>>"$LOG" | tail -1)"
 NODE_IP="$(echo "ip -4 route get 1.1.1.1 | grep -o 'src [0-9.]*' | cut -d' ' -f2" | $E2E_ROOT 2>>"$LOG" | tail -1)"
-log "box gateway $GATEWAY, node address $NODE_IP"
+# Boxes have no IPv6 network, but the kernel gives the bridge and each box a
+# link-local address; a box must not reach the node or another box with it.
+GATEWAY6="$(echo "ip -6 -br addr show proxbr0 scope link | awk '{print \$3}' | cut -d/ -f1" | $E2E_ROOT 2>>"$LOG" | tail -1)"
+log "box gateway $GATEWAY ($GATEWAY6), node address $NODE_IP"
 
 # reach BOX HOST PORT: the exit code of a TCP connect from the box: 0
 # connected, 1 refused, 124 no answer (dropped).
@@ -253,8 +256,8 @@ EOF
     log "network: internet yes, node no"
     RC="$(reach "$ID" 1.1.1.1 443)"
     [ "$RC" = 0 ] && check "box reaches the internet" ok || check "box reaches the internet (got $RC)" fail
-    for target in "$GATEWAY:8006" "$NODE_IP:8006" "$NODE_IP:8009"; do
-        RC="$(reach "$ID" "${target%:*}" "${target#*:}")"
+    for target in "$GATEWAY:8006" "$NODE_IP:8006" "$NODE_IP:8009" "$GATEWAY6%eth0:8006" "$GATEWAY6%eth0:22"; do
+        RC="$(reach "$ID" "${target%:*}" "${target##*:}")"
         [ "$RC" = 124 ] && check "box cannot reach the node at $target" ok \
             || check "box cannot reach the node at $target (got $RC)" fail
     done
@@ -276,9 +279,13 @@ if [ -n "$IDLE" ] && [ -n "$BUSY" ]; then
     [ "$RC" = 124 ] && check "a new box is isolated at once" ok || check "a new box is isolated at once (got $RC)" fail
     BUSY_VMID="$("$CLI" list --json | python3 -c 'import json,sys; print(next(b["vmid"] for b in json.load(sys.stdin) if b["id"] == sys.argv[1]))' "$BUSY")" || true
     BUSY_IP="$(echo "lxc-info -n $BUSY_VMID -iH | grep -v : | head -1" | $E2E_ROOT 2>>"$LOG" | tail -1)"
-    RC="$(reach "$IDLE" "$BUSY_IP" 22)"
-    [ "$RC" = 124 ] && check "a box cannot reach another box ($BUSY_IP)" ok \
-        || check "a box cannot reach another box ($BUSY_IP, got $RC)" fail
+    # lxc-info does not list link-local addresses; read it in the box.
+    BUSY_IP6="$("$CLI" exec "$BUSY" -- sh -c "awk '\$6 == \"eth0\" && \$1 ~ /^fe80/ {print \$1}' /proc/net/if_inet6 | sed 's/.\{4\}/&:/g; s/:\$//'" < /dev/null 2>>"$LOG")"
+    for target in "$BUSY_IP" "$BUSY_IP6%eth0"; do
+        RC="$(reach "$IDLE" "$target" 22)"
+        [ "$RC" = 124 ] && check "a box cannot reach another box ($target)" ok \
+            || check "a box cannot reach another box ($target, got $RC)" fail
+    done
 
     "$CLI" exec "$BUSY" -- sleep 170 < /dev/null >/dev/null 2>>"$LOG" &
     BUSY_EXEC=$!
