@@ -49,8 +49,9 @@ what already exists and fixes what is missing.
 | User `proxbox@pve` and its API token | The only identity that creates and deletes boxes |
 | Role `ProxboxService` | The service token's rights, on the pool, the storages, the box network and the nodes |
 | SDN zone `proxbox`, VNet `proxbr0` | A private box network with NAT and DHCP |
-| Firewall group `proxbox` | Every box gets it: internet out, nothing to private, shared, VPN or link-local ranges, nothing in |
-| Firewall group `proxbox-host`, as the first datacenter rule | Nodes drop traffic from the box network, except DHCP |
+| Firewall group `proxbox` | Every box gets it: IPv4 internet out, nothing to private, shared, VPN or link-local ranges, no IPv6, nothing in |
+| Firewall group `proxbox-host`, as the first datacenter rule | Nodes drop IPv4 traffic from the box network, except DHCP |
+| Datacenter rule on `proxbr0` | Nodes drop IPv6 arriving on the box network |
 | `/etc/pve/priv/proxbox/` | The service token and the settings, shared by every node; only root can read it |
 
 | Option | Default | Meaning |
@@ -120,12 +121,15 @@ list in `/etc/pve`. Quotas and the create lock are cluster-wide.
 ## Upgrades and logs
 
 Upgrade with `apt update && apt upgrade` on each node; the service restarts
-with the new version. Read the service log with `journalctl -u proxbox`.
+with the new version. Then run `proxbox init` again on one node, so the
+cluster gets any new firewall rules. Read the service log with
+`journalctl -u proxbox`.
 
 ## Removal
 
 `apt remove proxbox` stops and removes the service on that node. Boxes and
-the cluster-wide setup (pool, roles, service user, network, firewall groups
-and `/etc/pve/priv/proxbox/`) stay, because other nodes may still use them.
+the cluster-wide setup (pool, roles, service user, network, firewall groups,
+the two proxbox datacenter firewall rules and `/etc/pve/priv/proxbox/`)
+stay, because other nodes may still use them.
 Delete boxes first with `proxbox sweep` or from the web UI, then remove the
 rest by hand when no node runs proxbox.

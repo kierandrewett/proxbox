@@ -32,6 +32,7 @@ experiments, and work an AI agent should not do on your own machine.
   (6 hours by default).
 - **Isolated:** a box reaches the internet, but not your Proxmox nodes, your
   other boxes or your private networks, and nothing can connect into it.
+  See [Box network](#box-network).
 - **Whole cluster:** log in to any node and use boxes on every node.
 - **For agents too:** the same operations are MCP tools, over stdio or HTTP.
 
@@ -61,11 +62,18 @@ Components: main
 Signed-By: /usr/share/keyrings/proxbox.gpg
 EOF
 apt update && apt install proxbox skopeo dnsmasq
-systemctl disable --now dnsmasq   # Proxmox SDN starts its own dnsmasq per network
+systemctl disable --now dnsmasq
 echo net.ipv4.ip_forward=1 > /etc/sysctl.d/90-proxbox.conf && sysctl --system
 ```
 
-Boxes reach the internet through NAT, which needs IPv4 forwarding.
+| Step | Why |
+| --- | --- |
+| `skopeo` | Proxmox uses it to pull OCI images |
+| `dnsmasq`, then `disable --now dnsmasq` | Proxmox SDN starts its own dnsmasq to give boxes addresses; the package's default service would conflict with it |
+| `net.ipv4.ip_forward=1` | Lets the node pass box traffic out to the internet; Proxmox has it off by default |
+
+[Box network](#box-network) explains why boxes need these and what to check
+first.
 
 **2. Set up the cluster, on any one node:**
 
@@ -73,13 +81,15 @@ Boxes reach the internet through NAT, which needs IPv4 forwarding.
 proxbox init
 ```
 
-`init` creates a `proxbox` pool, roles, a service user, a private box network
-and two firewall groups. It is safe to run again.
+`init` creates a `proxbox` pool, roles, a service user, the private box
+network and its firewall rules. It is safe to run again.
 
 Box isolation needs the datacenter firewall on, which Proxmox has off by
-default. `init` stops and explains if it is off; to let it turn the firewall
-on, run `proxbox init --enable-firewall`. [Node setup](docs/nodes.md) lists
-what `init` changes, its options and the settings file.
+default. `init` stops and explains if it is off. To let it turn the firewall
+on, run `proxbox init --enable-firewall`. This changes the whole cluster:
+existing firewall rules on other guests start to apply, and if no incoming
+policy is set, `init` sets it to `ACCEPT` so traffic to the nodes is not cut
+off. [Node setup](docs/nodes.md#the-datacenter-firewall) has the details.
 
 **Expected result:** a list of `ok` lines and `proxbox is set up.`
 
@@ -148,6 +158,87 @@ krncllxy5q  build  pve1  running  15s  5h         docker.io/library/debian:trixi
 ```
 
 </details>
+
+## Box network
+
+On a standard Proxmox VE install, a container on `vmbr0` joins your local
+network: your router gives it an address, and it can reach every machine
+there. That is the right default for servers you run, but not for boxes,
+which run code that you or an agent do not fully trust.
+
+So boxes do not use `vmbr0`. `proxbox init` creates a separate private
+network with the Proxmox SDN feature (software-defined networking, part of
+Proxmox VE 9), and the firewall decides what boxes can reach:
+
+```mermaid
+flowchart LR
+    box["box<br/>10.248.0.x"] --> gw["proxbr0 on the node<br/>gateway 10.248.0.1"]
+    gw -- "NAT: leaves with the node's address" --> vmbr0["vmbr0"] --> router["your router"] --> internet["internet"]
+    gw -. "dropped by the firewall" .-> lan["your LAN, the nodes,<br/>other boxes, VPNs"]
+```
+
+| From a box to | Result | Why |
+| --- | --- | --- |
+| Public internet (IPv4) | Allowed | Group `proxbox` allows it; the node's NAT sends it out |
+| The DNS server set with `--dns` (default `1.1.1.1`) | Allowed | The first rules of group `proxbox`, so a private DNS server works too |
+| `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`: your LAN, other nodes' private addresses, other boxes | Dropped | Group `proxbox` |
+| `100.64.0.0/10` (Tailscale), `169.254.0.0/16` | Dropped | Group `proxbox` |
+| Any IPv6 address | Dropped | Group `proxbox`, and a datacenter rule that drops IPv6 arriving on `proxbr0` |
+| The node it runs on, at any IPv4 address | Dropped, except DHCP | Group `proxbox-host`, the first datacenter rule |
+| From anywhere into a box | Dropped | Each box's firewall has incoming policy `DROP`; NAT alone does not do this |
+
+Boxes get IPv4 only. They have no IPv6 network, but the kernel still gives
+each box a link-local `fe80::` address, so the firewall drops IPv6 too.
+
+One limit: if your nodes have public IPv4 addresses, a box can reach the
+other nodes at those addresses. NAT gives its traffic its own node's
+address, and the rules do not list public addresses. Nodes on a private LAN
+(the usual setup) are not affected.
+
+### What `init` sets up
+
+- SDN zone `proxbox` (type simple, DHCP by dnsmasq, Proxmox IPAM) and VNet
+  `proxbr0`. SDN config is cluster-wide, so every node gets the network.
+- Subnet `10.248.0.0/24` with gateway `10.248.0.1`, source NAT (SNAT), a DHCP
+  range and the DNS server for boxes. `init` then applies the SDN config.
+- Firewall groups `proxbox` (for boxes) and `proxbox-host` (for the nodes),
+  and the datacenter rule that drops IPv6 arriving on `proxbr0`.
+- On every box it creates, the service puts the network card on `proxbr0`
+  with DHCP, and turns on the box firewall with group `proxbox`, both
+  policies `DROP` and the MAC address filter.
+
+### What you set up, and check, before `init`
+
+| On | Do | If you skip it |
+| --- | --- | --- |
+| Every node | Install `dnsmasq` and disable its default service (step 1) | `init` stops: SDN cannot give boxes addresses |
+| Every node | `net.ipv4.ip_forward=1` (step 1) | `init` stops; on a node added later, the service logs a warning and its boxes have no internet |
+| Every node | `/etc/network/interfaces` contains `source /etc/network/interfaces.d/*` | `init` stops: SDN writes its bridges there. Nodes upgraded from old Proxmox versions can miss the line. |
+| The cluster | The datacenter firewall is on, or run `init --enable-firewall` | `init` stops and `create` refuses: Proxmox ignores box firewall rules while it is off. [Details](docs/nodes.md#the-datacenter-firewall). |
+| The cluster | `10.248.0.0/24` is not used by your LAN or VPN | Boxes cannot reach the overlapping addresses. Pick another range with `init --subnet`. |
+| The cluster | No unapplied SDN changes (Datacenter > SDN) | `init` stops, so it does not apply someone else's half-finished changes |
+
+To let boxes use a DNS server on your LAN, give its address with `--dns` the
+first time you run `init`. Boxes cannot reach other private addresses.
+`--subnet` and `--dns` apply only when `init` creates the subnet; later runs
+keep the existing one.
+
+Tested on Proxmox VE 9.3 with the default firewall settings.
+
+### Check that it works
+
+```sh
+proxbox create --name nettest --ttl 10m
+proxbox exec nettest -- getent hosts deb.debian.org
+proxbox exec nettest -- apt-get update
+proxbox exec nettest --timeout 5 -- bash -c '</dev/tcp/192.168.1.1/80'
+proxbox delete nettest
+```
+
+- `getent` prints the addresses of `deb.debian.org`: DNS works.
+- `apt-get update` downloads package lists: the internet works.
+- The `bash` line connects to `192.168.1.1` (use your router's address). It
+  exits with `124` after 5 seconds: the firewall dropped it.
 
 ## Everyday commands
 
