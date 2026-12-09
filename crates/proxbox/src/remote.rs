@@ -22,6 +22,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::cli::{Api, Socket, resolve_context};
 use crate::digest::{self, CHUNK};
+use crate::ui::{self, Counter};
 
 /// How a command ended.
 #[derive(Debug, Clone, Copy)]
@@ -86,11 +87,13 @@ pub async fn run_exec(
 
 /// Sends `source` into box `id` as `request` describes it, and returns the
 /// path the box wrote, after the box's size and SHA-256 match the request.
+/// `progress` counts the bytes sent.
 pub async fn send_file(
     api: &Api,
     id: &str,
     request: &PushRequest,
     mut source: impl AsyncRead + Unpin,
+    progress: Option<&Counter>,
 ) -> anyhow::Result<String> {
     let mut socket = api.websocket(&box_path(id, "push")).await?;
     socket.send(json(request)?).await?;
@@ -107,6 +110,9 @@ pub async fn send_file(
         tokio::select! {
             sent = sink.send(Message::Binary(buf[..n].to_vec().into())) => if sent.is_err() { break },
             event = &mut answer => { answered = Some(event); break }
+        }
+        if let Some(progress) = progress {
+            progress.advance(n as u64);
         }
     }
     let event = match answered {
@@ -135,17 +141,18 @@ pub async fn send_file(
 
 /// Reads file `remote` from box `id` into `sink`. Fails past `limit` bytes
 /// and when the size or SHA-256 differ from what the box sent. On failure
-/// `sink` may hold part of the file.
+/// `sink` may hold part of the file. `progress` counts the bytes received.
 pub async fn receive_file(
     api: &Api,
     id: &str,
     remote: &str,
     sink: &mut (impl AsyncWrite + Unpin),
     limit: Option<u64>,
+    progress: Option<&Counter>,
 ) -> anyhow::Result<Received> {
     let mut socket = api.websocket(&box_path(id, "pull")).await?;
     socket.send(json(&PullRequest { path: remote.to_owned() })?).await?;
-    let result = receive_into(&mut socket, sink, limit).await;
+    let result = receive_into(&mut socket, sink, limit, progress).await;
     let _ = socket.close(None).await;
     result
 }
@@ -154,6 +161,7 @@ async fn receive_into(
     socket: &mut Socket,
     sink: &mut (impl AsyncWrite + Unpin),
     limit: Option<u64>,
+    progress: Option<&Counter>,
 ) -> anyhow::Result<Received> {
     let mut hasher = Sha256::new();
     let mut size = 0u64;
@@ -168,6 +176,9 @@ async fn receive_into(
                 }
                 sink.write_all(&data).await.context("cannot write the received file")?;
                 hasher.update(&data);
+                if let Some(progress) = progress {
+                    progress.advance(data.len() as u64);
+                }
             }
             Some(Ok(Message::Text(text))) => match serde_json::from_str::<StreamEvent>(&text)? {
                 StreamEvent::Done { size: sent, sha256, mode, .. } => {
@@ -199,7 +210,8 @@ pub struct ExecArgs {
     #[arg(long, value_name = "SECONDS")]
     timeout: Option<u64>,
     /// The command and its arguments, run directly (not through a shell).
-    #[arg(last = true, required = true, value_name = "COMMAND")]
+    /// Everything from the command on belongs to it, so `--` is optional.
+    #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true, value_name = "COMMAND")]
     command: Vec<String>,
 }
 
@@ -232,7 +244,7 @@ pub async fn exec(context: Option<&str>, args: ExecArgs) -> anyhow::Result<i32> 
     .await?;
     if exit.timed_out {
         let secs = request.timeout_secs.unwrap_or_default();
-        eprintln!("proxbox: the command ran longer than {secs}s and was stopped");
+        ui::failure(&format!("the command ran longer than {secs}s and was stopped (exit 124)"));
     }
     Ok(exit.code)
 }
@@ -256,8 +268,11 @@ pub async fn push(context: Option<&str>, id: &str, local: &Path, remote: &str) -
     };
     let api = Api::new(&resolve_context(context)?)?;
     let file = tokio::fs::File::open(local).await.with_context(|| format!("cannot open {}", local.display()))?;
-    let path = send_file(&api, id, &request, file).await?;
-    eprintln!("Pushed {} to {id}:{path} ({size} bytes, SHA-256 {sha256}).", local.display());
+    let activity = ui::activity(format!("Pushing {} to {id}", local.display()));
+    activity.track(size);
+    let path = send_file(&api, id, &request, file, Some(&activity.counter())).await?;
+    activity.done(&format!("Pushed {} to {id}:{path} · {}", local.display(), ui::bytes(size)));
+    ui::detail("sha256", &format!("{sha256} (checked in the box)"));
     Ok(())
 }
 
@@ -281,8 +296,10 @@ pub async fn pull(context: Option<&str>, id: &str, remote: &str, local: &Path) -
     let api = Api::new(&resolve_context(context)?)?;
     let mut file =
         tokio::fs::File::create_new(&temp).await.with_context(|| format!("cannot create {}", temp.display()))?;
+    let activity = ui::activity(format!("Pulling {id}:{remote}"));
+    let counter = activity.counter();
     let result = async {
-        let received = receive_file(&api, id, remote, &mut file, None).await?;
+        let received = receive_file(&api, id, remote, &mut file, None, Some(&counter)).await?;
         file.set_permissions(std::fs::Permissions::from_mode(received.mode & 0o777)).await?;
         file.sync_all().await?;
         std::fs::rename(&temp, &target).with_context(|| format!("cannot replace {}", target.display()))?;
@@ -293,7 +310,8 @@ pub async fn pull(context: Option<&str>, id: &str, remote: &str, local: &Path) -
         let _ = std::fs::remove_file(&temp);
     }
     let received = result?;
-    eprintln!("Pulled {id}:{remote} to {} ({} bytes, SHA-256 {}).", target.display(), received.size, received.sha256);
+    activity.done(&format!("Pulled {id}:{remote} to {} · {}", target.display(), ui::bytes(received.size)));
+    ui::detail("sha256", &format!("{} (checked here)", received.sha256));
     Ok(())
 }
 

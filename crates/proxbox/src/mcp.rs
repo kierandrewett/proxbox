@@ -401,7 +401,7 @@ impl Tools {
         let size = bytes.len() as u64;
         let sha256 = digest::hex(&Sha256::digest(&bytes));
         let request = PushRequest { path: p.path, name, mode, size, sha256: sha256.clone() };
-        let path = remote::send_file(&api, &p.target, &request, bytes.as_slice()).await.map_err(text)?;
+        let path = remote::send_file(&api, &p.target, &request, bytes.as_slice(), None).await.map_err(text)?;
         reply(&PushResult { path, size, sha256 })
     }
 
@@ -411,7 +411,7 @@ impl Tools {
         let api = self.api(&context)?;
         let mut bytes = Vec::new();
         let received =
-            remote::receive_file(&api, &p.target, &p.path, &mut bytes, Some(MAX_FILE)).await.map_err(text)?;
+            remote::receive_file(&api, &p.target, &p.path, &mut bytes, Some(MAX_FILE), None).await.map_err(text)?;
         let (content, content_base64) = match String::from_utf8(bytes) {
             Ok(text) => (Some(text), None),
             Err(e) => (None, Some(base64::engine::general_purpose::STANDARD.encode(e.into_bytes()))),

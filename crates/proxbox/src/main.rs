@@ -9,6 +9,7 @@ mod paths;
 mod remote;
 mod serve;
 mod settings;
+mod ui;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -16,7 +17,13 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "proxbox", version, about = "Disposable Linux boxes on Proxmox VE")]
+#[command(
+    name = "proxbox",
+    version,
+    about = "Disposable Linux boxes on Proxmox VE, for people and AI agents",
+    styles = ui::HELP_STYLES,
+    after_help = ui::EXAMPLES,
+)]
 struct Cli {
     /// Context (cluster) to use. Default: the current context.
     #[arg(long, global = true, env = "PROXBOX_CONTEXT")]
@@ -52,6 +59,7 @@ enum Command {
         json: bool,
     },
     /// Run a command in a box; exits with the command's exit code.
+    #[command(after_help = ui::EXEC_EXAMPLES)]
     Exec(remote::ExecArgs),
     /// Copy a local file into a box.
     Push {
@@ -98,7 +106,7 @@ async fn main() -> ExitCode {
             return match remote::exec(context, exec).await {
                 Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(255)),
                 Err(e) => {
-                    eprintln!("error: {e:#}");
+                    ui::error(&e);
                     ExitCode::from(255)
                 }
             };
@@ -113,7 +121,7 @@ async fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e:#}");
+            ui::error(&e);
             ExitCode::FAILURE
         }
     }

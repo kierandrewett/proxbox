@@ -2,7 +2,7 @@
 //! `exec`, `push` and `pull` are in `remote`.
 //!
 //! Data goes to stdout (box IDs, tables, JSON); progress and messages go to
-//! stderr, so scripts can capture output cleanly.
+//! stderr through `ui`, so scripts can capture output cleanly.
 
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
@@ -18,6 +18,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::paths;
+use crate::ui::{self, Cell, Tone};
 
 /// `~/.config/proxbox/config.toml`.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -238,24 +239,29 @@ pub async fn login(args: LoginArgs) -> anyhow::Result<()> {
             bail!("the node certificate is {seen}, not the expected {expected}");
         }
     } else if !public {
-        eprintln!("The node's certificate is not publicly trusted. Its SHA-256 fingerprint is:");
-        eprintln!("  {seen}");
-        eprintln!("Compare it with the fingerprint under Node > System > Certificates in the Proxmox web UI.");
-        if !args.yes && !confirm("Trust this certificate?")? {
-            bail!("not trusted; nothing saved");
+        ui::warning("The node's certificate is not publicly trusted.");
+        ui::detail("fingerprint", &seen);
+        ui::hint("Compare it with Node > System > Certificates in the Proxmox web UI.");
+        if !args.yes {
+            if !std::io::stdin().is_terminal() {
+                bail!("cannot ask for confirmation without a terminal; pass --fingerprint or --yes");
+            }
+            if !ui::confirm("Trust this certificate?")? {
+                bail!("not trusted; nothing saved");
+            }
         }
     }
 
     let token_id = match args.token_id {
         Some(id) => id,
-        None => prompt("Proxmox API token ID (USER@REALM!NAME): ")?,
+        None => ui::ask("Proxmox API token ID (USER@REALM!NAME):")?,
     };
     if !token_id.contains('@') || !token_id.contains('!') {
         bail!("token ID must look like USER@REALM!NAME");
     }
     let secret = match std::env::var("PROXBOX_TOKEN_SECRET") {
         Ok(secret) => secret,
-        Err(_) => rpassword::prompt_password("Token secret: ").context("cannot read the token secret")?,
+        Err(_) => ui::ask_secret("Token secret:").context("cannot read the token secret")?,
     };
     let context = Saved { url: base.clone(), token: format!("{token_id}={}", secret.trim()), fingerprint: Some(seen) };
     let who: WhoAmI = Api::new(&context)?.get("/api/v1/whoami").await?;
@@ -268,9 +274,14 @@ pub async fn login(args: LoginArgs) -> anyhow::Result<()> {
     config.contexts.insert(name.clone(), context);
     config.current = Some(name.clone());
     config.save()?;
-    eprintln!("Logged in to node {} as {} (context {name}).", who.node, who.token_id);
-    if !who.can_create {
-        eprintln!("This token cannot use boxes yet: grant it the ProxboxUser role on /pool/proxbox.");
+    ui::success(&format!("Logged in to {} as {}", who.node, who.token_id));
+    ui::detail("context", &format!("{name} (current)"));
+    ui::detail("node", &format!("{} · proxbox {}", base, who.version));
+    if who.can_create {
+        ui::next("proxbox create");
+    } else {
+        ui::warning("This token cannot use boxes yet.");
+        ui::hint("Grant it the ProxboxUser role on /pool/proxbox.");
     }
     Ok(())
 }
@@ -318,13 +329,28 @@ pub async fn create(context: Option<&str>, args: CreateArgs) -> anyhow::Result<(
         ttl_secs: args.ttl,
         keep: args.keep,
     };
-    eprintln!("Creating box...");
+    let what = request.name.as_deref().map_or_else(|| "a box".to_owned(), |name| format!("box {name}"));
+    let where_ = request.node.as_deref().map(|node| format!(" on {node}")).unwrap_or_default();
+    let activity = ui::activity(format!("Creating {what}{where_}"));
     let info = api.create(&request).await?;
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&info)?);
-    } else {
-        eprintln!("Created box {} ({}) on {}, VMID {}.", info.id, info.name, info.node, info.vmid);
-        println!("{}", info.id);
+        activity.clear();
+        ui::data(&serde_json::to_string_pretty(&info)?);
+        return Ok(());
+    }
+    activity.done(&format!("Created {} · {}", info.name, info.id));
+    ui::detail("node", &format!("{} · VMID {}", info.node, info.vmid));
+    ui::detail("size", &format!("{} CPU · {} GB memory · {} GB disk", request.cpu, request.mem_gb, request.disk_gb));
+    ui::detail("image", &info.image);
+    let lease = info.lease_until.map_or_else(
+        || "kept until you delete it".to_owned(),
+        |until| format!("deleted after {} idle", left(until - crate::serve::worker::unix_now())),
+    );
+    ui::detail("lease", &lease);
+    ui::next(&format!("proxbox exec {} uname -a", info.name));
+    // Scripts read the ID from stdout; at a terminal the summary shows it.
+    if !ui::stdout_is_terminal() {
+        ui::data(&info.id);
     }
     Ok(())
 }
@@ -333,36 +359,58 @@ pub async fn list(context: Option<&str>, json: bool) -> anyhow::Result<()> {
     let api = Api::new(&resolve_context(context)?)?;
     let boxes = api.list().await?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&boxes)?);
+        ui::data(&serde_json::to_string_pretty(&boxes)?);
         return Ok(());
     }
     if boxes.is_empty() {
-        eprintln!("No boxes.");
+        ui::hint("No boxes yet.");
+        ui::next("proxbox create");
         return Ok(());
     }
     let now = crate::serve::worker::unix_now();
-    let rows: Vec<[String; 7]> = boxes
+    let rows: Vec<Vec<Cell>> = boxes
         .iter()
         .map(|b| {
-            [
-                b.id.clone(),
-                b.name.clone(),
-                b.node.clone(),
-                b.status.clone(),
-                age(now - b.created),
-                b.lease_until.map_or_else(|| "kept".to_owned(), |until| age(until - now)),
-                b.image.clone(),
+            let status = match b.status.as_str() {
+                "running" => Tone::Good,
+                "stopped" => Tone::Warn,
+                _ => Tone::Dim,
+            };
+            let lease = match b.lease_until {
+                None => Cell::new("kept", Tone::Dim),
+                Some(until) => {
+                    let remaining = until - now;
+                    let tone = match remaining {
+                        ..300 => Tone::Bad,
+                        300..1800 => Tone::Warn,
+                        _ => Tone::Plain,
+                    };
+                    Cell::new(left(remaining), tone)
+                }
+            };
+            vec![
+                Cell::new(&b.id, Tone::Accent),
+                Cell::new(&b.name, Tone::Plain),
+                Cell::new(&b.node, Tone::Plain),
+                Cell::new(format!("● {}", b.status), status),
+                Cell::new(age(now - b.created), Tone::Dim),
+                lease,
+                Cell::new(b.image.strip_prefix("docker.io/library/").unwrap_or(&b.image), Tone::Dim),
             ]
         })
         .collect();
-    print_table(["ID", "NAME", "NODE", "STATUS", "AGE", "IDLE LEFT", "IMAGE"], &rows);
+    ui::table(&["ID", "NAME", "NODE", "STATUS", "AGE", "IDLE LEFT", "IMAGE"], &rows);
+    let running = boxes.iter().filter(|b| b.status == "running").count();
+    let plural = if boxes.len() == 1 { "box" } else { "boxes" };
+    ui::footer(&format!("{} {plural} · {running} running", boxes.len()));
     Ok(())
 }
 
 pub async fn delete(context: Option<&str>, key: &str) -> anyhow::Result<()> {
     let api = Api::new(&resolve_context(context)?)?;
+    let activity = ui::activity(format!("Deleting {key}"));
     api.delete(key).await?;
-    eprintln!("Deleted {key}.");
+    activity.done(&format!("Deleted {key}"));
     Ok(())
 }
 
@@ -373,48 +421,39 @@ pub async fn sweep(context: Option<&str>, yes: bool, json: bool) -> anyhow::Resu
     if !yes && std::io::stdin().is_terminal() {
         let boxes = api.list().await?;
         if boxes.is_empty() {
-            eprintln!("No boxes.");
+            ui::hint("No boxes to delete.");
             return Ok(());
         }
-        let names: Vec<String> = boxes.iter().map(|b| format!("{} ({})", b.id, b.name)).collect();
-        eprintln!("This deletes {} boxes: {}", boxes.len(), names.join(", "));
-        if !confirm("Delete them?")? {
-            bail!("nothing deleted");
+        ui::warning(&format!("This deletes all {} of your boxes:", boxes.len()));
+        for b in &boxes {
+            ui::detail(&b.id, &format!("{} · {} · {}", b.name, b.node, b.status));
+        }
+        if !ui::confirm("Delete them?")? {
+            ui::hint("Nothing deleted.");
+            return Ok(());
         }
     }
+    let activity = ui::activity("Deleting your boxes");
     let result = api.sweep().await?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&result)?);
+        activity.clear();
+        ui::data(&serde_json::to_string_pretty(&result)?);
     } else {
-        for id in &result.deleted {
-            println!("{id}");
-        }
+        let plural = if result.deleted.len() == 1 { "box" } else { "boxes" };
+        activity.done(&format!("Deleted {} {plural}", result.deleted.len()));
         for failure in &result.failed {
-            eprintln!("cannot delete {}: {}", failure.id, failure.error);
+            ui::failure(&format!("cannot delete {}: {}", failure.id, failure.error));
         }
-        eprintln!("Deleted {} boxes.", result.deleted.len());
+        if !ui::stdout_is_terminal() {
+            for id in &result.deleted {
+                ui::data(id);
+            }
+        }
     }
     if !result.failed.is_empty() {
         bail!("{} boxes were not deleted", result.failed.len());
     }
     Ok(())
-}
-
-fn print_table<const N: usize>(headers: [&str; N], rows: &[[String; N]]) {
-    let mut widths = headers.map(str::len);
-    for row in rows {
-        for (width, cell) in widths.iter_mut().zip(row) {
-            *width = (*width).max(cell.len());
-        }
-    }
-    let line = |cells: Vec<&str>| {
-        let padded: Vec<String> = cells.iter().zip(widths).map(|(c, w)| format!("{c:<w$}")).collect();
-        println!("{}", padded.join("  ").trim_end());
-    };
-    line(headers.to_vec());
-    for row in rows {
-        line(row.iter().map(String::as_str).collect());
-    }
 }
 
 /// Short human form of a number of seconds: 45s, 12m, 5h, 3d.
@@ -425,6 +464,24 @@ fn age(secs: i64) -> String {
         60..3600 => format!("{}m", secs / 60),
         3600..86_400 => format!("{}h", secs / 3600),
         _ => format!("{}d", secs / 86_400),
+    }
+}
+
+/// Time left, rounded up to the minute: 45s, 12m, 1h 59m, 2h, 2d 3h. A
+/// fresh 2h lease shows 2h, not 1h.
+fn left(secs: i64) -> String {
+    let secs = secs.max(0);
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    let minutes = (secs + 59) / 60;
+    let (days, hours, mins) = (minutes / 1440, minutes % 1440 / 60, minutes % 60);
+    match (days, hours, mins) {
+        (0, 0, m) => format!("{m}m"),
+        (0, h, 0) => format!("{h}h"),
+        (0, h, m) => format!("{h}h {m}m"),
+        (d, 0, _) => format!("{d}d"),
+        (d, h, _) => format!("{d}d {h}h"),
     }
 }
 
@@ -497,22 +554,6 @@ pub(crate) async fn connect_tls(
     tcp.set_nodelay(true)?;
     let connector = tokio_rustls::TlsConnector::from(config);
     connector.connect(server_name, tcp).await.with_context(|| format!("TLS handshake with {base} failed"))
-}
-
-fn confirm(question: &str) -> anyhow::Result<bool> {
-    if !std::io::stdin().is_terminal() {
-        bail!("cannot ask for confirmation without a terminal; pass --fingerprint or --yes");
-    }
-    let answer = prompt(&format!("{question} [y/N] "))?;
-    Ok(matches!(answer.as_str(), "y" | "Y" | "yes"))
-}
-
-fn prompt(question: &str) -> anyhow::Result<String> {
-    eprint!("{question}");
-    std::io::stderr().flush()?;
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    Ok(line.trim().to_owned())
 }
 
 #[cfg(test)]
