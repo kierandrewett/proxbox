@@ -249,6 +249,8 @@ Replace `BOX` with a box ID or name.
 | Keep a box until you delete it | `proxbox create --keep` |
 | List your boxes | `proxbox list` |
 | Run a command | `proxbox exec BOX COMMAND [ARGS...]` |
+| Open a shell in a box | `proxbox shell BOX` |
+| Run an interactive program, such as `top` or `vim` | `proxbox exec -it BOX top` |
 | Run as another user, with a time limit | `proxbox exec BOX --user nobody --timeout 60 COMMAND` |
 | Copy a file into a box | `proxbox push BOX ./file /path/in/box` |
 | Copy a file out of a box | `proxbox pull BOX /path/in/box ./file` |
@@ -284,7 +286,16 @@ How `exec` reads its arguments:
   it, as with `docker exec`.
 - A `--` before the command is allowed but not needed.
 - Your standard input always goes to the command, as `docker exec -i` does.
-  There is no `-t` (a terminal in the box) yet; that comes with `shell`.
+  `-i` is accepted for that habit.
+
+With `-t`, the command runs on a terminal in the box, as with `docker exec
+-t`. You get a prompt, colours, Ctrl-C, and a terminal that follows your
+window size. It needs a terminal here, and the node must run proxbox 0.6.0
+or later. Output and errors then both arrive on standard output.
+
+`proxbox shell BOX` is `exec -it` with a login shell: bash when the image has
+it, else sh. Add `--user NAME` for another user. Closing the window or
+losing the connection ends the shell; reattaching is not built yet.
 
 | Detail | Value |
 | --- | --- |

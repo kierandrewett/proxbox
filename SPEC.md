@@ -4,7 +4,7 @@ Status: phases 1 to 5 are released, latest 0.5.0 (install, `init`, `login`,
 `create`, `list`, `delete`, `exec`, `push`, `pull`, leases, reaper, `sweep`,
 quotas, firewall groups, forwarding between nodes, placement, quotas across a
 cluster, MCP at `/mcp`, `proxbox mcp` and `proxbox mcp --listen`). Phase 6
-(`shell`) is not started.
+is partly built: `exec -t` and `shell` without reattach, for 0.6.0.
 
 ## Objective
 
@@ -14,10 +14,10 @@ VE nodes, through a small, script-friendly command surface:
 ```text
 proxbox login URL
 proxbox create [--name N] [--cpu 2] [--mem 4] [--disk 12] [--image IMAGE] [--node NODE] [--ttl 6h | --keep]
-proxbox exec ID [--user U] [--timeout S] [--] COMMAND...
+proxbox exec ID [-it] [--user U] [--timeout S] [--] COMMAND...
 proxbox push ID LOCAL REMOTE
 proxbox pull ID REMOTE LOCAL
-proxbox shell ID
+proxbox shell ID [--user U]
 proxbox delete ID
 proxbox list
 proxbox sweep
@@ -166,7 +166,8 @@ used only to find boxes.
 ### Exec, files and shell
 
 - **exec:** the worker starts `lxc-attach -n VMID --clear-env --uid U --gid G
-  -v HOME=.. -v USER=.. -v LOGNAME=.. -v TERM=dumb -- ARGV...`. LXC applies
+  -v HOME=.. -v USER=.. -v LOGNAME=.. -v TERM=.. -- ARGV...`, with
+  `TERM=dumb` unless the client asks for a terminal. LXC applies
   the container's AppArmor profile, seccomp filter, cgroup and capability
   limits, as it does for `pct exec`; proxbox does not reimplement them.
   `--clear-env` keeps the image's configured environment, PATH included.
@@ -190,9 +191,20 @@ used only to find boxes.
   writes a temporary file and renames it into place after the size and
   SHA-256 match; a pull ends with the SHA-256, which the client checks
   before renaming its own temporary file.
-- **shell:** `lxc-attach` as for exec, with a pty. The owning node keeps the
-  pty for 10 minutes after a disconnect, so `proxbox shell ID` reattaches.
-  Sessions do not survive a service restart.
+- **exec -t:** the client sends its window size and `TERM` in the request.
+  The front opens a pty and passes the slave three times as the command's
+  streams. The worker starts `lxc-attach` in a new session with the slave as
+  its controlling terminal; lxc-attach then opens a terminal in the box and
+  copies between the two. A `Resize` message sets the size on the master, so
+  lxc-attach gets SIGWINCH and resizes the terminal in the box. Output and
+  errors arrive together as standard output. The client puts its own
+  terminal in raw mode, so Ctrl-C and other keys reach the box. Stopping it
+  signals lxc-attach's session; the command in the box gets SIGHUP when its
+  terminal closes. Nodes before 0.6.0 ignore the terminal, so the client
+  checks the node version first.
+- **shell:** `exec -t` with a login shell: bash when the image has it, else
+  sh. Not built yet: the owning node keeping the pty for 10 minutes after a
+  disconnect, so `proxbox shell ID` reattaches.
 
 ### Lifecycle and reaping
 
@@ -417,7 +429,7 @@ file over about 800 lines.
 | 3 | Leases, reaper, `sweep`, `--keep`, `--ttl`, quotas, firewall group | An idle box is reaped; a box with an open exec is not; a box cannot reach the node |
 | 4 | Forwarding between nodes, placement | On a two-node cluster, exec through node A into a box on node B |
 | 5 | MCP at `/mcp` and `proxbox mcp` | An AI agent creates, execs in and deletes a box through an MCP client |
-| 6 | `shell` with reattach | A shell survives a client reconnect |
+| 6 | `shell` and `exec -t` (released in 0.6.0); reattach not built yet | A shell survives a client reconnect |
 
 ## Assumptions
 
