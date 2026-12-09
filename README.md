@@ -8,16 +8,7 @@ files in and out, and let it delete itself when you stop using it.
 [AI agents (MCP)](#ai-agents-mcp) · [Node setup](docs/nodes.md) ·
 [Help](#troubleshooting) · [Design](SPEC.md)
 
-```console
-$ proxbox create --name build --cpu 2 --mem 2
-Creating box...
-Created box krncllxy5q (build) on pve1, VMID 100.
-krncllxy5q
-$ proxbox exec build -- uname -a
-Linux build 7.0.14-32-pve #1 SMP PREEMPT_DYNAMIC PMX 7.0.14-32 (2026-12-02T18:38Z) x86_64 GNU/Linux
-$ proxbox delete build
-Deleted build.
-```
+![proxbox in a terminal: create a box, list it, run a command in it, push a file and delete it](docs/cli.svg)
 
 A **box** is an unprivileged Linux container on Proxmox VE, made from an OCI
 image such as `debian:trixie`. Boxes are for short jobs: builds, tests,
@@ -136,7 +127,8 @@ proxbox login https://pve1.example.com:8009
 | Proxmox API token ID | `USER@REALM!NAME`, for example `alice@pve!laptop` |
 | Token secret | The secret from `pveum user token add` (hidden while you type) |
 
-**Expected result:** `Logged in to node pve1 as alice@pve!laptop (context pve1.example.com).`
+**Expected result:** `✓ Logged in to pve1 as alice@pve!laptop`, then the
+saved context and the next command to try.
 
 The CLI saves the URL, token and certificate fingerprint in
 `~/.config/proxbox/config.toml`, readable only by you. Log in to several
@@ -146,22 +138,12 @@ clusters and pick one with `--context NAME`.
 
 ```sh
 proxbox create --name build --cpu 2 --mem 4 --disk 12 --image docker.io/library/debian:trixie
-proxbox exec build -- sh -c 'apt-get update && apt-get install -y make'
+proxbox exec build sh -c 'apt-get update && apt-get install -y make'
 proxbox push build ./src.tar.gz /root/
-proxbox exec build -- tar -xzf /root/src.tar.gz -C /root
+proxbox exec build tar -xzf /root/src.tar.gz -C /root
 proxbox pull build /root/out.bin ./out.bin
 proxbox delete build
 ```
-
-<details>
-<summary>Example output of <code>proxbox list</code></summary>
-
-```text
-ID          NAME   NODE  STATUS   AGE  IDLE LEFT  IMAGE
-krncllxy5q  build  pve1  running  15s  5h         docker.io/library/debian:trixie
-```
-
-</details>
 
 ## Box network
 
@@ -244,9 +226,9 @@ Tested on Proxmox VE 9.3 with the default firewall settings.
 
 ```sh
 proxbox create --name nettest --ttl 10m
-proxbox exec nettest -- getent hosts deb.debian.org
-proxbox exec nettest -- apt-get update
-proxbox exec nettest --timeout 5 -- bash -c '</dev/tcp/192.168.1.1/80'
+proxbox exec nettest getent hosts deb.debian.org
+proxbox exec nettest apt-get update
+proxbox exec nettest --timeout 5 bash -c '</dev/tcp/192.168.1.1/80'
 proxbox delete nettest
 ```
 
@@ -266,8 +248,8 @@ Replace `BOX` with a box ID or name.
 | Keep a box for 30 minutes, 2 hours or 3 days of idle time | `proxbox create --ttl 30m` / `2h` / `3d` |
 | Keep a box until you delete it | `proxbox create --keep` |
 | List your boxes | `proxbox list` |
-| Run a command | `proxbox exec BOX -- COMMAND [ARGS...]` |
-| Run as another user, with a time limit | `proxbox exec BOX --user nobody --timeout 60 -- COMMAND` |
+| Run a command | `proxbox exec BOX COMMAND [ARGS...]` |
+| Run as another user, with a time limit | `proxbox exec BOX --user nobody --timeout 60 COMMAND` |
 | Copy a file into a box | `proxbox push BOX ./file /path/in/box` |
 | Copy a file out of a box | `proxbox pull BOX /path/in/box ./file` |
 | Delete a box | `proxbox delete BOX` |
@@ -276,6 +258,11 @@ Replace `BOX` with a box ID or name.
 
 Add `--json` to `create`, `list` and `sweep` for output a script can read.
 Data goes to standard output; messages go to standard error.
+
+At a terminal, proxbox shows colour, a spinner with the elapsed time, and
+transfer progress. Set `NO_COLOR=1` to turn colour off. When standard
+output is not a terminal, `create` prints the new box ID there and `sweep`
+the deleted IDs, so `ID=$(proxbox create)` works.
 
 ### Leases
 
@@ -289,8 +276,15 @@ Data goes to standard output; messages go to standard error.
 
 ### Commands and files
 
-`exec` runs the command directly, not through a shell. For pipes and
-redirects, use `sh -c '...'`.
+How `exec` reads its arguments:
+
+- It runs the command directly, not through a shell. For pipes and
+  redirects, use `sh -c '...'`.
+- Options go before the command: everything from the command on belongs to
+  it, as with `docker exec`.
+- A `--` before the command is allowed but not needed.
+- Your standard input always goes to the command, as `docker exec -i` does.
+  There is no `-t` (a terminal in the box) yet; that comes with `shell`.
 
 | Detail | Value |
 | --- | --- |
@@ -412,7 +406,7 @@ Skip `login` with environment variables:
 ID=$(proxbox create --ttl 1h)
 trap 'proxbox delete "$ID"' EXIT
 proxbox push "$ID" ./ci.sh /root/
-proxbox exec "$ID" -- sh /root/ci.sh
+proxbox exec "$ID" sh /root/ci.sh
 ```
 
 ## Troubleshooting

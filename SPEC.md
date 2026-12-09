@@ -14,14 +14,14 @@ VE nodes, through a small, script-friendly command surface:
 ```text
 proxbox login URL
 proxbox create [--name N] [--cpu 2] [--mem 4] [--disk 12] [--image IMAGE] [--node NODE] [--ttl 6h | --keep]
-proxbox exec ID [--user U] [--timeout S] -- COMMAND...
+proxbox exec ID [--user U] [--timeout S] [--] COMMAND...
 proxbox push ID LOCAL REMOTE
 proxbox pull ID REMOTE LOCAL
 proxbox shell ID
 proxbox delete ID
 proxbox list
 proxbox sweep
-proxbox mcp
+proxbox mcp [--listen ADDR]
 ```
 
 The same operations are MCP tools, so an AI agent with no local machine can use
