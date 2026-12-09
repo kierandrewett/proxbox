@@ -49,6 +49,7 @@ pub const EXAMPLES: &str = "Examples:
 /// Shown under `proxbox exec --help`.
 pub const EXEC_EXAMPLES: &str = "Examples:
   proxbox exec build uname -a
+  proxbox exec -it build bash
   proxbox exec build sh -c 'make && make test'
   proxbox exec --timeout 60 --user nobody build ./job
   echo hello | proxbox exec build cat";

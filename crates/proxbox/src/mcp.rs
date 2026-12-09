@@ -341,11 +341,11 @@ impl Tools {
         A non-zero exit code is a result, not an error.")]
     async fn exec(&self, context: RequestContext<RoleServer>, Parameters(p): Parameters<ExecParams>) -> Reply {
         let api = self.api(&context)?;
-        let request = ExecRequest { argv: p.argv, user: p.user, timeout_secs: p.timeout_secs };
+        let request = ExecRequest { argv: p.argv, user: p.user, timeout_secs: p.timeout_secs, tty: None };
         let (stdin_tx, stdin_rx) = tokio::sync::mpsc::channel(1);
         if let Some(stdin) = p.stdin {
             // Room for one chunk: this never waits.
-            let _ = stdin_tx.try_send(stdin.into_bytes());
+            let _ = stdin_tx.try_send(remote::Input::Data(stdin.into_bytes()));
         }
         drop(stdin_tx);
         let mut out = Captured::default();

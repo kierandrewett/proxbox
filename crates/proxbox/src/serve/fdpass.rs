@@ -122,6 +122,8 @@ impl FdInbox {
 pub enum Kind {
     Pipe,
     Socket,
+    /// A terminal: the slave side of a pty the front opened.
+    Terminal,
 }
 
 impl Kind {
@@ -129,12 +131,18 @@ impl Kind {
         let want = match self {
             Self::Pipe => libc::S_IFIFO,
             Self::Socket => libc::S_IFSOCK,
+            Self::Terminal => libc::S_IFCHR,
         };
         // SAFETY: stat is plain data that fstat fills in.
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: fstat on a descriptor we own.
         let ok = unsafe { libc::fstat(fd.as_raw_fd(), &raw mut stat) } == 0;
-        ok && stat.st_mode & libc::S_IFMT == want
+        if !ok || stat.st_mode & libc::S_IFMT != want {
+            return false;
+        }
+        // A character device must also be a terminal, not, say, /dev/mem.
+        // SAFETY: isatty only reads the descriptor's state.
+        !matches!(self, Self::Terminal) || unsafe { libc::isatty(fd.as_raw_fd()) } == 1
     }
 }
 

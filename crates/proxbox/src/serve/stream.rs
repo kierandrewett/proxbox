@@ -2,18 +2,21 @@
 //! to the descriptors the worker uses. The front never opens anything in a
 //! box itself; it only moves bytes and reports the worker's answer.
 
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::stream::SplitStream;
 use futures_util::{SinkExt, StreamExt};
-use nix::fcntl::OFlag;
-use proxbox_api::types::{ExecRequest, PullRequest, PushRequest, STDERR, STDOUT, StreamEvent};
+use nix::fcntl::{FcntlArg, OFlag};
+use proxbox_api::types::{ExecRequest, PullRequest, PushRequest, STDERR, STDOUT, StreamEvent, Tty};
 use serde::de::DeserializeOwned;
+use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::pipe;
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 
 use super::ipc::{WorkerClient, WorkerError, WorkerOp, WorkerReply};
 use crate::digest::CHUNK;
@@ -23,22 +26,65 @@ use crate::digest::CHUNK;
 /// is left behind.
 const DRAIN_IDLE: Duration = Duration::from_millis(200);
 
+/// Longest a terminal command's first input waits for lxc-attach to set up
+/// the terminal.
+const RAW_WAIT: Duration = Duration::from_secs(5);
+
+/// The front's ends of a command's streams.
+enum Ends {
+    /// Three pipes: stdin to write, stdout and stderr to read.
+    Pipes { stdin: OwnedFd, stdout: OwnedFd, stderr: OwnedFd },
+    /// The controlling side of the command's terminal.
+    Tty(Arc<AsyncFd<OwnedFd>>),
+}
+
+/// The command's descriptors for the worker, and the front's ends.
+fn streams(tty: Option<&Tty>) -> Result<(Vec<OwnedFd>, Ends), String> {
+    match tty {
+        None => {
+            let (stdin_r, stdin_w) = pipe_pair().map_err(|e| format!("cannot create pipes: {e}"))?;
+            let (stdout_r, stdout_w) = pipe_pair().map_err(|e| format!("cannot create pipes: {e}"))?;
+            let (stderr_r, stderr_w) = pipe_pair().map_err(|e| format!("cannot create pipes: {e}"))?;
+            Ok((vec![stdin_r, stdout_w, stderr_w], Ends::Pipes { stdin: stdin_w, stdout: stdout_r, stderr: stderr_r }))
+        }
+        Some(tty) => {
+            let size = window(tty.rows, tty.cols);
+            let pty = nix::pty::openpty(Some(&size), None::<&nix::sys::termios::Termios>)
+                .map_err(|e| format!("cannot open a terminal: {e}"))?;
+            nix::fcntl::fcntl(&pty.master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))
+                .map_err(|e| format!("cannot set up the terminal: {e}"))?;
+            let slave = pty.slave;
+            let copies = (0..2).map(|_| slave.try_clone()).collect::<std::io::Result<Vec<_>>>();
+            let mut fds = copies.map_err(|e| format!("cannot set up the terminal: {e}"))?;
+            fds.insert(0, slave);
+            // SAFETY: the OwnedFd is a valid descriptor that nothing else
+            // replaces or closes while the AsyncFd owns it.
+            let master =
+                unsafe { AsyncFd::register(pty.master) }.map_err(|e| format!("cannot set up the terminal: {e}"))?;
+            Ok((fds, Ends::Tty(Arc::new(master))))
+        }
+    }
+}
+
 pub async fn exec(worker: WorkerClient, vmid: u32, mut socket: WebSocket) {
     let request: ExecRequest = match first_request(&mut socket).await {
         Ok(request) => request,
         Err(message) => return finish(socket, StreamEvent::Error { message }).await,
     };
-    let pipes = (|| Ok::<_, nix::Error>((pipe_pair()?, pipe_pair()?, pipe_pair()?)))();
-    let Ok(((stdin_r, stdin_w), (stdout_r, stdout_w), (stderr_r, stderr_w))) = pipes else {
-        return finish(socket, error("cannot create pipes for the command")).await;
+    let (theirs, ours) = match streams(request.tty.as_ref()) {
+        Ok(streams) => streams,
+        Err(message) => return finish(socket, error(&message)).await,
     };
     let op = WorkerOp::Exec { vmid, request };
-    let call = match worker.begin(op, &[stdin_r.as_fd(), stdout_w.as_fd(), stderr_w.as_fd()]).await {
+    let fds: Vec<_> = theirs.iter().map(AsFd::as_fd).collect();
+    let call = match worker.begin(op, &fds).await {
         Ok(call) => call,
         Err(e) => return finish(socket, error(&e.message)).await,
     };
-    // The worker has its own copies; keeping ours would hold the pipes open.
-    drop((stdin_r, stdout_w, stderr_w));
+    // The worker has its own copies; keeping ours would hold the streams
+    // open after the command ends.
+    drop(fds);
+    drop(theirs);
     let call_id = call.id;
 
     let (mut sink, stream) = socket.split();
@@ -52,9 +98,19 @@ pub async fn exec(worker: WorkerClient, vmid: u32, mut socket: WebSocket) {
         let _ = sink.close().await;
     });
     let (exited_tx, exited_rx) = watch::channel(false);
-    let stdout = tokio::spawn(pump(stdout_r, STDOUT, tx.clone(), exited_rx.clone()));
-    let stderr = tokio::spawn(pump(stderr_r, STDERR, tx.clone(), exited_rx));
-    let mut input = tokio::spawn(forward_stdin(stream, stdin_w));
+    let (outputs, mut input): (Vec<JoinHandle<()>>, JoinHandle<()>) = match ours {
+        Ends::Pipes { stdin, stdout, stderr } => (
+            vec![
+                tokio::spawn(pump(stdout, STDOUT, tx.clone(), exited_rx.clone())),
+                tokio::spawn(pump(stderr, STDERR, tx.clone(), exited_rx)),
+            ],
+            tokio::spawn(forward_stdin(stream, stdin)),
+        ),
+        Ends::Tty(master) => (
+            vec![tokio::spawn(pump_tty(master.clone(), tx.clone(), exited_rx))],
+            tokio::spawn(forward_tty(stream, master)),
+        ),
+    };
 
     let reply = call.reply();
     tokio::pin!(reply);
@@ -74,8 +130,9 @@ pub async fn exec(worker: WorkerClient, vmid: u32, mut socket: WebSocket) {
     };
     input.abort();
     let _ = exited_tx.send(true);
-    let _ = stdout.await;
-    let _ = stderr.await;
+    for output in outputs {
+        let _ = output.await;
+    }
     let event = match result {
         Ok(WorkerReply::Exited { code, timed_out }) => StreamEvent::Exit { code, timed_out },
         Ok(other) => error(&format!("unexpected worker reply {other:?}")),
@@ -184,10 +241,7 @@ async fn pump(fd: OwnedFd, tag: u8, tx: mpsc::Sender<Message>, mut exited: watch
             Ok(0) | Err(_) => return,
             Ok(n) => n,
         };
-        let mut message = Vec::with_capacity(n + 1);
-        message.push(tag);
-        message.extend_from_slice(&buf[..n]);
-        if tx.send(Message::Binary(message.into())).await.is_err() {
+        if tx.send(tagged(tag, &buf[..n])).await.is_err() {
             return;
         }
     }
@@ -212,6 +266,111 @@ async fn forward_stdin(mut stream: SplitStream<WebSocket>, stdin: OwnedFd) {
             _ => {}
         }
     }
+}
+
+/// Reads the terminal and sends it as standard output. Ends when the
+/// terminal closes (read fails with EIO once the command and lxc-attach
+/// are gone), or after the command exits and the terminal stays quiet.
+async fn pump_tty(master: Arc<AsyncFd<OwnedFd>>, tx: mpsc::Sender<Message>, mut exited: watch::Receiver<bool>) {
+    let mut buf = vec![0u8; CHUNK];
+    let mut draining = false;
+    loop {
+        let ready = if draining {
+            match tokio::time::timeout(DRAIN_IDLE, master.readable()).await {
+                Ok(ready) => ready,
+                Err(_) => return,
+            }
+        } else {
+            tokio::select! {
+                ready = master.readable() => ready,
+                _ = exited.changed() => { draining = true; continue }
+            }
+        };
+        let Ok(mut guard) = ready else { return };
+        match guard.try_io(|fd| nix::unistd::read(fd.get_ref(), &mut buf).map_err(std::io::Error::from)) {
+            Ok(Ok(0) | Err(_)) => return,
+            Ok(Ok(n)) => {
+                if tx.send(tagged(STDOUT, &buf[..n])).await.is_err() {
+                    return;
+                }
+            }
+            Err(_would_block) => {}
+        }
+    }
+}
+
+/// Writes client input to the terminal and applies window size changes,
+/// until the client leaves. End of input means nothing on a terminal: the
+/// user types Ctrl-D for that.
+async fn forward_tty(mut stream: SplitStream<WebSocket>, master: Arc<AsyncFd<OwnedFd>>) {
+    let mut ready = false;
+    while let Some(Ok(message)) = stream.next().await {
+        match message {
+            Message::Binary(data) => {
+                if !ready {
+                    wait_for_raw(&master).await;
+                    ready = true;
+                }
+                if write_all(&master, &data).await.is_err() {
+                    return;
+                }
+            }
+            Message::Text(t) => {
+                if let Ok(StreamEvent::Resize { rows, cols }) = serde_json::from_str(&t)
+                    && rows > 0
+                    && cols > 0
+                {
+                    let size = window(rows, cols);
+                    // SAFETY: TIOCSWINSZ reads one winsize from a valid pointer.
+                    unsafe { libc::ioctl(master.get_ref().as_raw_fd(), libc::TIOCSWINSZ, &raw const size) };
+                }
+            }
+            Message::Close(_) => return,
+            _ => {}
+        }
+    }
+}
+
+/// Waits until lxc-attach has put the terminal in raw mode, at most
+/// `RAW_WAIT`. Input written before then was lost (seen on Proxmox VE 9.3),
+/// so keys typed while the command starts would not reach it.
+async fn wait_for_raw(master: &AsyncFd<OwnedFd>) {
+    let deadline = tokio::time::Instant::now() + RAW_WAIT;
+    while tokio::time::Instant::now() < deadline {
+        // SAFETY: termios is plain data; tcgetattr fills it in. On Linux the
+        // master reports the settings of the terminal pair.
+        let mut settings: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: tcgetattr writes one termios to a valid pointer.
+        let ok = unsafe { libc::tcgetattr(master.get_ref().as_raw_fd(), &raw mut settings) } == 0;
+        if !ok || settings.c_lflag & libc::ICANON == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn write_all(fd: &AsyncFd<OwnedFd>, mut data: &[u8]) -> std::io::Result<()> {
+    while !data.is_empty() {
+        let mut guard = fd.writable().await?;
+        match guard.try_io(|fd| nix::unistd::write(fd.get_ref(), data).map_err(std::io::Error::from)) {
+            Ok(Ok(n)) => data = &data[n..],
+            Ok(Err(e)) => return Err(e),
+            Err(_would_block) => {}
+        }
+    }
+    Ok(())
+}
+
+fn window(rows: u16, cols: u16) -> libc::winsize {
+    libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 }
+}
+
+/// One output message: the stream tag, then the bytes.
+fn tagged(tag: u8, data: &[u8]) -> Message {
+    let mut message = Vec::with_capacity(data.len() + 1);
+    message.push(tag);
+    message.extend_from_slice(data);
+    Message::Binary(message.into())
 }
 
 /// The JSON request every stream starts with.

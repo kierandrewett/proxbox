@@ -378,6 +378,34 @@ export PROXBOX_CONTEXT=e2e
     || check "sweep kept another token's box" fail
 PROXBOX_CONTEXT=e2e-other "$CLI" delete "$OTHER" >>"$LOG" 2>&1 || true
 
+log "terminal: exec -it and shell, as a person at a keyboard"
+TTYBOX="$(new_box "tty-$TOKEN_NAME")" || TTYBOX=""
+if [ -n "$TTYBOX" ]; then
+    rc=0
+    python3 e2e/tty_client.py "$CLI" "$TTYBOX" > "$WORK/tty.out" 2>>"$LOG" || rc=$?
+    seen=0
+    while IFS= read -r line; do
+        case "$line" in
+            "PASS "*) check "${line#PASS }" ok; seen=1 ;;
+            "FAIL "*) check "${line#FAIL }" fail; seen=1 ;;
+            *) echo "$line" >> "$LOG" ;;
+        esac
+    done < "$WORK/tty.out"
+    [ "$seen" = 1 ] || check "the terminal client stopped early (exit $rc; see the log)" fail
+    # The timed-out terminal command and its background child must be gone.
+    sleeping="$("$CLI" exec "$TTYBOX" sh -c 'for p in /proc/[0-9]*; do cat "$p/comm" 2>/dev/null; done | grep -c "^sleep$" || true' 2>>"$LOG")"
+    [ "$sleeping" = 0 ] && check "nothing of a timed-out terminal command is left in the box" ok \
+        || check "a timed-out terminal command left $sleeping sleep processes in the box" fail
+    rc=0
+    msg="$("$CLI" exec -t "$TTYBOX" true < /dev/null 2>&1)" || rc=$?
+    [ "$rc" = 255 ] && echo "$msg" | grep -q "needs a terminal" \
+        && check "exec -t without a terminal is refused" ok \
+        || check "exec -t without a terminal (exit $rc: $msg)" fail
+    "$CLI" delete "$TTYBOX" >>"$LOG" 2>&1 || true
+else
+    check "create a box for the terminal checks" fail
+fi
+
 log "MCP: an agent's client creates, runs commands in and deletes a box"
 . e2e/mcp-lib.sh
 echo "cat /etc/pve/pve-root-ca.pem" | $E2E_ROOT 2>>"$LOG" > "$WORK/ca.pem"

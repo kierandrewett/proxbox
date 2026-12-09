@@ -123,7 +123,8 @@ impl Worker {
 
     async fn exec(&self, id: u64, vmid: u32, request: &ExecRequest) -> Result<WorkerReply, WorkerError> {
         // Take the descriptors first, so they never wait unclaimed.
-        let stdio = self.fds.take(id, 3, fdpass::Kind::Pipe).await?;
+        let kind = if request.tty.is_some() { fdpass::Kind::Terminal } else { fdpass::Kind::Pipe };
+        let stdio = self.fds.take(id, 3, kind).await?;
         attach::validate(request)?;
         let root = self.open_box(vmid).await?;
         let user = root.user(request.user.as_deref()).await?;

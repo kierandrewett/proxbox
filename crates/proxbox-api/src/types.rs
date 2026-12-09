@@ -92,6 +92,10 @@ pub struct ErrorBody {
 /// `StreamEvent::Eof` when it ends. The server sends output as binary
 /// messages whose first byte is the stream (`STDOUT` or `STDERR`), then
 /// one `StreamEvent::Exit`.
+///
+/// With `tty`, the command runs on a terminal: its output and errors arrive
+/// together as `STDOUT`, and the client sends `StreamEvent::Resize` when its
+/// window changes. Nodes before 0.6.0 ignore `tty`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecRequest {
     /// Program and arguments. Run directly, not through a shell.
@@ -100,7 +104,22 @@ pub struct ExecRequest {
     pub user: Option<String>,
     /// Kill the command after this many seconds. `None` sets no limit.
     pub timeout_secs: Option<u64>,
+    /// Run the command on a terminal of this size and type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tty: Option<Tty>,
 }
+
+/// The client's terminal, for `ExecRequest::tty`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tty {
+    pub rows: u16,
+    pub cols: u16,
+    /// `TERM` for the command, such as `xterm-256color`.
+    pub term: String,
+}
+
+/// The first proxbox version whose nodes run `exec` on a terminal.
+pub const TTY_SINCE: (u32, u32) = (0, 6);
 
 /// First byte of an exec output message: standard output.
 pub const STDOUT: u8 = 1;
@@ -147,6 +166,11 @@ pub enum StreamEvent {
     Exit {
         code: i32,
         timed_out: bool,
+    },
+    /// Client to server, with `ExecRequest::tty`: the window size changed.
+    Resize {
+        rows: u16,
+        cols: u16,
     },
     /// A push or pull finished and the checksum matched. `path` is where the
     /// file is in the box; `mode` holds its permission bits.

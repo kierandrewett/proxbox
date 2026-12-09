@@ -61,6 +61,14 @@ enum Command {
     /// Run a command in a box; exits with the command's exit code.
     #[command(after_help = ui::EXEC_EXAMPLES)]
     Exec(remote::ExecArgs),
+    /// Open a login shell in a box on a terminal, like `exec -it BOX bash`.
+    Shell {
+        /// Box ID or name.
+        id: String,
+        /// User name or uid in the box. Default: root.
+        #[arg(long)]
+        user: Option<String>,
+    },
     /// Copy a local file into a box.
     Push {
         /// Box ID or name.
@@ -100,17 +108,8 @@ async fn main() -> ExitCode {
         Command::List { json } => cli::list(context, json).await,
         Command::Delete { id } => cli::delete(context, &id).await,
         Command::Sweep { yes, json } => cli::sweep(context, yes, json).await,
-        Command::Exec(exec) => {
-            // The command's own exit code; 255 when proxbox itself failed,
-            // as ssh does, so the two stay apart.
-            return match remote::exec(context, exec).await {
-                Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(255)),
-                Err(e) => {
-                    ui::error(&e);
-                    ExitCode::from(255)
-                }
-            };
-        }
+        Command::Exec(exec) => return exit_code(remote::exec(context, exec).await),
+        Command::Shell { id, user } => return exit_code(remote::shell(context, id, user).await),
         Command::Push { id, local, remote: path } => remote::push(context, &id, &local, &path).await,
         Command::Pull { id, remote: path, local } => remote::pull(context, &id, &path, &local).await,
         Command::Init(init) => init::run(&init),
@@ -123,6 +122,18 @@ async fn main() -> ExitCode {
         Err(e) => {
             ui::error(&e);
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// The command's own exit code; 255 when proxbox itself failed, as ssh
+/// does, so the two stay apart.
+fn exit_code(result: anyhow::Result<i32>) -> ExitCode {
+    match result {
+        Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(255)),
+        Err(e) => {
+            ui::error(&e);
+            ExitCode::from(255)
         }
     }
 }

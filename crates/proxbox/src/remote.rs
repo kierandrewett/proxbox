@@ -5,15 +5,16 @@
 //! `send_file` and `receive_file` speak the protocol; the CLI commands and
 //! the MCP tools supply the bytes and decide where output goes.
 
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use futures_util::stream::SplitStream;
 use futures_util::{SinkExt, StreamExt};
+use nix::sys::termios::{self, SetArg, Termios};
 use proxbox_api::pve::segment;
-use proxbox_api::types::{ExecRequest, PullRequest, PushRequest, STDERR, STDOUT, StreamEvent};
+use proxbox_api::types::{ExecRequest, PullRequest, PushRequest, STDERR, STDOUT, StreamEvent, TTY_SINCE, Tty};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -41,26 +42,35 @@ pub struct Received {
     pub mode: u32,
 }
 
-/// Runs `request` in box `id`. Chunks from `stdin` go to the command; the
-/// command's input ends when the channel closes. Each output chunk goes to
+/// What the client sends a running command.
+pub enum Input {
+    /// Bytes for its standard input.
+    Data(Vec<u8>),
+    /// The terminal window has this many rows and columns now.
+    Resize { rows: u16, cols: u16 },
+}
+
+/// Runs `request` in box `id`. Input from `input` goes to the command; its
+/// standard input ends when the channel closes. Each output chunk goes to
 /// `output` with its stream, `STDOUT` or `STDERR`.
 pub async fn run_exec(
     api: &Api,
     id: &str,
     request: &ExecRequest,
-    mut stdin: mpsc::Receiver<Vec<u8>>,
+    mut input: mpsc::Receiver<Input>,
     mut output: impl FnMut(u8, &[u8]) -> anyhow::Result<()>,
 ) -> anyhow::Result<Exit> {
     let mut socket = api.websocket(&box_path(id, "exec")).await?;
     socket.send(json(request)?).await?;
     let (mut sink, mut stream) = socket.split();
-    let mut stdin_open = true;
+    let mut input_open = true;
     loop {
         tokio::select! {
-            chunk = stdin.recv(), if stdin_open => match chunk {
-                Some(data) => sink.send(Message::Binary(data.into())).await?,
+            next = input.recv(), if input_open => match next {
+                Some(Input::Data(data)) => sink.send(Message::Binary(data.into())).await?,
+                Some(Input::Resize { rows, cols }) => sink.send(json(&StreamEvent::Resize { rows, cols })?).await?,
                 None => {
-                    stdin_open = false;
+                    input_open = false;
                     sink.send(json(&StreamEvent::Eof)?).await?;
                 }
             },
@@ -209,44 +219,139 @@ pub struct ExecArgs {
     /// Kill the command after this many seconds and exit with 124.
     #[arg(long, value_name = "SECONDS")]
     timeout: Option<u64>,
+    /// Run the command on a terminal in the box, for shells and full-screen
+    /// programs. Needs a terminal here.
+    #[arg(short = 't', long)]
+    tty: bool,
+    /// Accepted for `docker exec -i` habits: standard input always goes to
+    /// the command.
+    #[arg(short = 'i', long)]
+    interactive: bool,
     /// The command and its arguments, run directly (not through a shell).
     /// Everything from the command on belongs to it, so `--` is optional.
     #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true, value_name = "COMMAND")]
     command: Vec<String>,
 }
 
+/// Starts the user's login shell: bash when the image has it, else sh.
+const LOGIN_SHELL: &str = "if command -v bash >/dev/null 2>&1; then exec bash -l; fi; exec sh -l";
+
+/// `proxbox shell`: a login shell on a terminal in the box.
+pub async fn shell(context: Option<&str>, id: String, user: Option<String>) -> anyhow::Result<i32> {
+    let command = ["sh", "-c", LOGIN_SHELL].map(str::to_owned).into();
+    exec(context, ExecArgs { id, user, timeout: None, tty: true, interactive: true, command }).await
+}
+
 /// Runs a command in a box and returns its exit code. Standard input goes
-/// to the command; its output comes back on the matching local stream.
+/// to the command; its output comes back on the matching local stream, or
+/// all on standard output with a terminal.
 pub async fn exec(context: Option<&str>, args: ExecArgs) -> anyhow::Result<i32> {
+    let _ = args.interactive;
     let api = Api::new(&resolve_context(context)?)?;
-    let request = ExecRequest { argv: args.command, user: args.user, timeout_secs: args.timeout };
+    let tty = if args.tty { Some(terminal(&api).await?) } else { None };
+    let request = ExecRequest { argv: args.command, user: args.user, timeout_secs: args.timeout, tty: tty.clone() };
 
     // A plain thread reads stdin: a blocked read there cannot keep the
     // process alive once the command has finished.
-    let (stdin_tx, stdin_rx) = mpsc::channel::<Vec<u8>>(4);
+    let (input_tx, input_rx) = mpsc::channel::<Input>(4);
+    let stdin_tx = input_tx.clone();
     std::thread::spawn(move || {
         let mut stdin = std::io::stdin().lock();
         let mut buf = vec![0u8; CHUNK];
         while let Ok(n @ 1..) = stdin.read(&mut buf) {
-            if stdin_tx.blocking_send(buf[..n].to_vec()).is_err() {
+            if stdin_tx.blocking_send(Input::Data(buf[..n].to_vec())).is_err() {
                 return;
             }
         }
     });
+    // Keys go to the box as typed, Ctrl-C included, until this is dropped.
+    let raw = match tty {
+        Some(_) => {
+            tokio::spawn(follow_window(input_tx));
+            Some(RawMode::enter()?)
+        }
+        None => {
+            drop(input_tx);
+            None
+        }
+    };
 
-    let exit = run_exec(&api, &args.id, &request, stdin_rx, |tag, data| {
+    let exit = run_exec(&api, &args.id, &request, input_rx, |tag, data| {
         if tag == STDOUT {
             write_out(&mut std::io::stdout().lock(), data)
         } else {
             write_out(&mut std::io::stderr().lock(), data)
         }
     })
-    .await?;
+    .await;
+    drop(raw);
+    let exit = exit?;
     if exit.timed_out {
         let secs = request.timeout_secs.unwrap_or_default();
         ui::failure(&format!("the command ran longer than {secs}s and was stopped (exit 124)"));
     }
     Ok(exit.code)
+}
+
+/// This terminal's size and type for `exec -t`, after checking that there
+/// is a terminal and that the node can run a command on one.
+async fn terminal(api: &Api) -> anyhow::Result<Tty> {
+    if !std::io::stdin().is_terminal() {
+        bail!("-t needs a terminal on standard input; leave it out to pipe input in");
+    }
+    let node: serde_json::Value = api.get("/api/v1/version").await?;
+    let version = node.get("version").and_then(serde_json::Value::as_str).unwrap_or("0.0.0");
+    let mut parts = version.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    if (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) < TTY_SINCE {
+        bail!("the node runs proxbox {version}; -t needs {}.{} or later there", TTY_SINCE.0, TTY_SINCE.1);
+    }
+    let (rows, cols) = window_size().unwrap_or((24, 80));
+    let term = std::env::var("TERM").ok().filter(|t| !t.is_empty()).unwrap_or_else(|| "xterm-256color".to_owned());
+    Ok(Tty { rows, cols, term })
+}
+
+/// Rows and columns of the terminal on stdout or stdin.
+fn window_size() -> Option<(u16, u16)> {
+    [libc::STDOUT_FILENO, libc::STDIN_FILENO].into_iter().find_map(|fd| {
+        // SAFETY: winsize is plain data; TIOCGWINSZ fills it in.
+        let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+        // SAFETY: TIOCGWINSZ writes one winsize to a valid pointer.
+        let ok = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &raw mut size) } == 0;
+        (ok && size.ws_row > 0 && size.ws_col > 0).then_some((size.ws_row, size.ws_col))
+    })
+}
+
+/// Sends the window size to the box each time this terminal is resized.
+async fn follow_window(input: mpsc::Sender<Input>) {
+    let Ok(mut changes) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change()) else {
+        return;
+    };
+    while changes.recv().await.is_some() {
+        if let Some((rows, cols)) = window_size()
+            && input.send(Input::Resize { rows, cols }).await.is_err()
+        {
+            return;
+        }
+    }
+}
+
+/// This terminal in raw mode; dropping it restores the old settings.
+struct RawMode(Termios);
+
+impl RawMode {
+    fn enter() -> anyhow::Result<Self> {
+        let saved = termios::tcgetattr(std::io::stdin()).context("cannot read the terminal settings")?;
+        let mut raw = saved.clone();
+        termios::cfmakeraw(&mut raw);
+        termios::tcsetattr(std::io::stdin(), SetArg::TCSANOW, &raw).context("cannot set up the terminal")?;
+        Ok(Self(saved))
+    }
+}
+
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        let _ = termios::tcsetattr(std::io::stdin(), SetArg::TCSANOW, &self.0);
+    }
 }
 
 /// Copies a local file into a box. `remote` is an absolute path, or an
