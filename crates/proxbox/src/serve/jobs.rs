@@ -25,7 +25,9 @@ pub const READ_MAX: usize = 1 << 20;
 /// Longest a read waits for new output.
 pub const WAIT_MAX: Duration = Duration::from_secs(30);
 
-/// Jobs one token may have on one node, finished ones included.
+/// Jobs one token may hold on one node. At this many, a new job makes room
+/// by forgetting the token's oldest finished job; only this many running
+/// jobs refuse a new one. The cap bounds the output kept in memory.
 pub const PER_OWNER: usize = 64;
 
 /// A finished job is forgotten this long after it ended.
@@ -178,22 +180,44 @@ impl Jobs {
         jobs
     }
 
-    /// Adds a job, unless its owner already has `PER_OWNER` here.
+    /// Makes room for one more job of `owner`, forgetting its oldest
+    /// finished jobs if it holds `PER_OWNER`. Checked before a command
+    /// starts, so a refused command never runs.
+    pub fn make_room(&self, owner: &str) -> Result<(), String> {
+        self.forget_old();
+        make_room(&mut lock(&self.0), owner)
+    }
+
+    /// Adds a job, after making room as `make_room` does.
     pub fn add(&self, job: Arc<Job>) -> Result<(), String> {
         self.forget_old();
-        let owner = job.info().owner;
+        let info = job.info();
         let mut jobs = lock(&self.0);
-        if jobs.values().filter(|j| j.info().owner == owner).count() >= PER_OWNER {
-            return Err(format!("{owner} already has {PER_OWNER} jobs on this node; wait for some to end"));
-        }
-        let id = job.info().id;
-        jobs.insert(id, job);
+        make_room(&mut jobs, &info.owner)?;
+        jobs.insert(info.id, job);
         Ok(())
     }
 
     fn forget_old(&self) {
         lock(&self.0).retain(|_, job| lock(&job.ended).is_none_or(|ended| ended.elapsed() < KEEP_FINISHED));
     }
+}
+
+/// Forgets `owner`'s oldest finished jobs until it holds fewer than
+/// `PER_OWNER`; fails when the rest are all running.
+fn make_room(jobs: &mut HashMap<String, Arc<Job>>, owner: &str) -> Result<(), String> {
+    while jobs.values().filter(|j| j.info().owner == owner).count() >= PER_OWNER {
+        let oldest = jobs
+            .iter()
+            .filter(|(_, j)| j.info().owner == owner)
+            .filter_map(|(id, j)| lock(&j.ended).map(|ended| (ended, id.clone())))
+            .min();
+        let Some((_, id)) = oldest else {
+            return Err(format!("{owner} already has {PER_OWNER} running jobs on this node; wait for some to end"));
+        };
+        jobs.remove(&id);
+    }
+    Ok(())
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

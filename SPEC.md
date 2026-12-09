@@ -228,8 +228,11 @@ snapshot (LVM-thin, ZFS). The service role has `VM.Clone`, `VM.Snapshot` and
   to 30 seconds for something new, and says where each stream ends. A kill
   cancels the worker request, which stops the process group as below. Jobs
   live in the front: a service restart loses them and their output, and the
-  command may go on in the box. Each token may hold 64 jobs per node; a
-  finished job is forgotten an hour after it ended. The MCP `exec` runs every
+  command may go on in the box. Each token may hold 64 jobs per node, which
+  bounds the output kept in memory. At 64, a new job makes room by
+  forgetting the token's oldest finished job; only 64 running jobs refuse a
+  new one, with 429 `quota`, checked before the command starts. A finished
+  job is also forgotten an hour after it ended. The MCP `exec` runs every
   command as a job and waits up to `wait_secs` (45 by default) for it.
 - **stopping an exec:** signals to `lxc-attach` do not reach the command in
   the box (checked on Proxmox VE 9.3: it keeps running after `lxc-attach`

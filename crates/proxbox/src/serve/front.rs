@@ -829,9 +829,12 @@ async fn job_start(
         };
     require_console(&caller, &target).await?;
     let (worker, jobs) = (state.worker.clone(), state.jobs.clone());
-    let info = stream::start_job(worker, jobs, target.vmid, target.id, caller.token_id, request)
-        .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let info = stream::start_job(worker, jobs, target.vmid, target.id, caller.token_id, request).await.map_err(
+        |e| match e {
+            stream::StartJobError::Full(message) => ApiError(StatusCode::TOO_MANY_REQUESTS, message),
+            stream::StartJobError::Failed(message) => ApiError(StatusCode::INTERNAL_SERVER_ERROR, message),
+        },
+    )?;
     eprintln!("[job] {} started in box {} by {}", info.id, info.box_id, info.owner);
     Ok((StatusCode::CREATED, Json(info)).into_response())
 }

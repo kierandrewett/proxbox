@@ -223,9 +223,17 @@ pub async fn pull(worker: WorkerClient, vmid: u32, mut socket: WebSocket) {
     finish(socket, transfer_event(call.reply().await)).await;
 }
 
+/// Why `start_job` did not start a job.
+pub enum StartJobError {
+    /// The owner already has `jobs::PER_OWNER` running jobs on this node.
+    Full(String),
+    Failed(String),
+}
+
 /// Starts `request` as a background job in box `vmid` and returns at once.
 /// The command's output goes into the job, where `jobs` keeps it for
-/// readers; the job ends when the worker reports the command's end.
+/// readers; the job ends when the worker reports the command's end. The
+/// caller has refused `tty`.
 pub async fn start_job(
     worker: WorkerClient,
     jobs: Arc<Jobs>,
@@ -233,15 +241,17 @@ pub async fn start_job(
     box_id: String,
     owner: String,
     request: JobRequest,
-) -> Result<JobInfo, String> {
-    if request.exec.tty.is_some() {
-        return Err("a job cannot run on a terminal".into());
-    }
-    let (theirs, ours) = streams(None)?;
+) -> Result<JobInfo, StartJobError> {
+    // Before the command starts: a refused command must not run at all.
+    jobs.make_room(&owner).map_err(StartJobError::Full)?;
+    let (theirs, ours) = streams(None).map_err(StartJobError::Failed)?;
     let Ends::Pipes { stdin, stdout, stderr } = ours else { unreachable!("streams(None) makes pipes") };
     let argv = request.exec.argv.clone();
     let fds: Vec<_> = theirs.iter().map(AsFd::as_fd).collect();
-    let call = worker.begin(WorkerOp::Exec { vmid, request: request.exec }, &fds).await.map_err(|e| e.message)?;
+    let call = worker
+        .begin(WorkerOp::Exec { vmid, request: request.exec }, &fds)
+        .await
+        .map_err(|e| StartJobError::Failed(e.message))?;
     drop(fds);
     drop(theirs);
     let info = JobInfo {
@@ -256,10 +266,12 @@ pub async fn start_job(
         ended: None,
     };
     let job = Job::new(info.clone(), call.id);
+    // Another start may have taken the last slot since make_room; then this
+    // command is stopped at once.
     if let Err(e) = jobs.add(job.clone()) {
         let _ = worker.call(WorkerOp::Cancel { id: call.id }).await;
         let _ = call.reply().await;
-        return Err(e);
+        return Err(StartJobError::Full(e));
     }
     tokio::spawn(async move {
         // Standard input gets the request's text, then ends.
