@@ -27,8 +27,10 @@ done
 
 tag="${PROXBOX_VERSION:-}"
 if [ -z "$tag" ]; then
-    tag="$(curl -fsSL "https://api.github.com/repos/$repo/releases/latest" \
-        | sed -n 's/.*"tag_name": *"\(v[^"]*\)".*/\1/p' | head -n 1)"
+    # The releases/latest page redirects to .../tag/vX.Y.Z. Unlike the
+    # GitHub API it has no hourly limit per address.
+    tag="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$repo/releases/latest" \
+        | sed -n 's#.*/tag/\(v[^/]*\)$#\1#p')"
     [ -n "$tag" ] || fail "cannot find the latest release of $repo"
 fi
 version="${tag#v}"
