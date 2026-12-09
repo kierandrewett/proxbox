@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/proxbox", "crates/proxbox-api"]
 
 [workspace.package]
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.88"
 license = "AGPL-3.0-only"
@@ -19,7 +19,7 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 getrandom = "0.3"
 libc = "0.2"
 nix = { version = "0.30", features = ["fs", "net", "socket", "uio", "user"] }
-proxbox-api = { path = "crates/proxbox-api", version = "0.4.1" }
+proxbox-api = { path = "crates/proxbox-api", version = "0.5.0" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-manual-roots-no-provider"] }
 rmcp = { version = "3.12", default-features = false, features = [
     "server",
