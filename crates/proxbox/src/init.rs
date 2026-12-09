@@ -22,9 +22,11 @@ const SERVICE_TOKEN_NAME: &str = "service";
 const USER_ROLE: &str = "ProxboxUser";
 const SERVICE_ROLE: &str = "ProxboxService";
 const USER_PRIVILEGES: &str = "VM.Audit,VM.Console,Pool.Audit";
+/// What the service token may do in the pool. `VM.Clone` and the snapshot
+/// privileges are for clone and snapshots (0.7); rerunning `init` adds them.
 const SERVICE_PRIVILEGES: &str = "VM.Allocate,VM.Audit,VM.Console,VM.PowerMgmt,VM.Config.CPU,VM.Config.Memory,\
-VM.Config.Disk,VM.Config.Network,VM.Config.Options,Datastore.AllocateSpace,Datastore.AllocateTemplate,\
-Datastore.Audit,SDN.Use,Pool.Audit,Sys.AccessNetwork,Sys.Audit";
+VM.Config.Disk,VM.Config.Network,VM.Config.Options,VM.Clone,VM.Snapshot,VM.Snapshot.Rollback,\
+Datastore.AllocateSpace,Datastore.AllocateTemplate,Datastore.Audit,SDN.Use,Pool.Audit,Sys.AccessNetwork,Sys.Audit";
 
 #[derive(Debug, clap::Args)]
 pub struct InitArgs {

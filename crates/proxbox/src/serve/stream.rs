@@ -10,7 +10,9 @@ use axum::extract::ws::{Message, WebSocket};
 use futures_util::stream::SplitStream;
 use futures_util::{SinkExt, StreamExt};
 use nix::fcntl::{FcntlArg, OFlag};
-use proxbox_api::types::{ExecRequest, PullRequest, PushRequest, STDERR, STDOUT, StreamEvent, Tty};
+use proxbox_api::types::{
+    ExecRequest, JobInfo, JobRequest, JobState, PullRequest, PushRequest, STDERR, STDOUT, StreamEvent, Tty,
+};
 use serde::de::DeserializeOwned;
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -19,6 +21,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use super::ipc::{WorkerClient, WorkerError, WorkerOp, WorkerReply};
+use super::jobs::{self, Job, Jobs};
 use crate::digest::CHUNK;
 
 /// After the command exits, output still buffered in the pipes is sent; a
@@ -134,7 +137,7 @@ pub async fn exec(worker: WorkerClient, vmid: u32, mut socket: WebSocket) {
         let _ = output.await;
     }
     let event = match result {
-        Ok(WorkerReply::Exited { code, timed_out }) => StreamEvent::Exit { code, timed_out },
+        Ok(WorkerReply::Exited { code, timed_out, .. }) => StreamEvent::Exit { code, timed_out },
         Ok(other) => error(&format!("unexpected worker reply {other:?}")),
         Err(e) => error(&e.message),
     };
@@ -218,6 +221,107 @@ pub async fn pull(worker: WorkerClient, vmid: u32, mut socket: WebSocket) {
     }
     drop(ours);
     finish(socket, transfer_event(call.reply().await)).await;
+}
+
+/// Starts `request` as a background job in box `vmid` and returns at once.
+/// The command's output goes into the job, where `jobs` keeps it for
+/// readers; the job ends when the worker reports the command's end.
+pub async fn start_job(
+    worker: WorkerClient,
+    jobs: Arc<Jobs>,
+    vmid: u32,
+    box_id: String,
+    owner: String,
+    request: JobRequest,
+) -> Result<JobInfo, String> {
+    if request.exec.tty.is_some() {
+        return Err("a job cannot run on a terminal".into());
+    }
+    let (theirs, ours) = streams(None)?;
+    let Ends::Pipes { stdin, stdout, stderr } = ours else { unreachable!("streams(None) makes pipes") };
+    let argv = request.exec.argv.clone();
+    let fds: Vec<_> = theirs.iter().map(AsFd::as_fd).collect();
+    let call = worker.begin(WorkerOp::Exec { vmid, request: request.exec }, &fds).await.map_err(|e| e.message)?;
+    drop(fds);
+    drop(theirs);
+    let info = JobInfo {
+        id: crate::digest::random_hex(6),
+        box_id,
+        owner,
+        argv,
+        state: JobState::Running,
+        exit_code: None,
+        error: None,
+        started: jobs::unix_now(),
+        ended: None,
+    };
+    let job = Job::new(info.clone(), call.id);
+    if let Err(e) = jobs.add(job.clone()) {
+        let _ = worker.call(WorkerOp::Cancel { id: call.id }).await;
+        let _ = call.reply().await;
+        return Err(e);
+    }
+    tokio::spawn(async move {
+        // Standard input gets the request's text, then ends.
+        let input = request.stdin.unwrap_or_default();
+        tokio::spawn(async move {
+            if let Ok(mut pipe) = pipe::Sender::from_owned_fd(stdin) {
+                let _ = pipe.write_all(input.as_bytes()).await;
+            }
+        });
+        let (exited_tx, exited_rx) = watch::channel(false);
+        let outputs = [
+            tokio::spawn(collect(stdout, true, job.clone(), exited_rx.clone())),
+            tokio::spawn(collect(stderr, false, job.clone(), exited_rx)),
+        ];
+        let result = call.reply().await;
+        let _ = exited_tx.send(true);
+        for output in outputs {
+            let _ = output.await;
+        }
+        match result {
+            // The worker says whether the kill stopped the command, so a
+            // command that ends on its own while a kill is on its way still
+            // reads as exited.
+            Ok(WorkerReply::Exited { code, timed_out, cancelled }) => {
+                let state = if cancelled {
+                    JobState::Killed
+                } else if timed_out {
+                    JobState::TimedOut
+                } else {
+                    JobState::Exited
+                };
+                job.finish(state, Some(code), None);
+            }
+            Ok(other) => job.finish(JobState::Failed, None, Some(format!("unexpected worker reply {other:?}"))),
+            Err(e) => job.finish(JobState::Failed, None, Some(e.message)),
+        }
+    });
+    Ok(info)
+}
+
+/// Reads one output pipe of a job into it, as `pump` does for a WebSocket.
+async fn collect(fd: OwnedFd, stdout: bool, job: Arc<Job>, mut exited: watch::Receiver<bool>) {
+    let Ok(mut pipe) = pipe::Receiver::from_owned_fd(fd) else { return };
+    let mut buf = vec![0u8; CHUNK];
+    let mut draining = false;
+    loop {
+        let read = if draining {
+            match tokio::time::timeout(DRAIN_IDLE, pipe.read(&mut buf)).await {
+                Ok(read) => read,
+                Err(_) => return,
+            }
+        } else {
+            tokio::select! {
+                read = pipe.read(&mut buf) => read,
+                _ = exited.changed() => { draining = true; continue }
+            }
+        };
+        match read {
+            Ok(0) | Err(_) => return,
+            Ok(n) => job.output(stdout, &buf[..n]),
+        }
+    }
 }
 
 /// Reads output from one pipe and sends it tagged with its stream.

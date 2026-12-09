@@ -7,19 +7,23 @@
 //! API, so authentication, permissions and forwarding to other nodes are the
 //! same as for the CLI.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context as _;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use proxbox_api::types::{
-    Archive, CreateRequest, ErrorBody, ExecRequest, FILES_SINCE, PullRequest, PushPart, PushRequest, STDOUT, WhoAmI,
+    Archive, BOXES_SINCE, BoxInfo, CloneRequest, CreateRequest, ErrorBody, ExecRequest, FILES_SINCE, Info, JobInfo,
+    JobOutput, JobRequest, JobState, PullRequest, PushPart, PushRequest, ResizeRequest, STDOUT, SnapshotInfo,
+    SnapshotRequest, SweepResult, WhoAmI,
 };
 use rmcp::handler::server::router::tool::ToolRouter;
-use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, ContentBlock};
+use rmcp::handler::server::wrapper::{Json, Parameters};
+use rmcp::model::ProgressNotificationParam;
 use rmcp::service::RequestContext;
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
@@ -56,6 +60,17 @@ pub struct Tools {
     tool_router: ToolRouter<Self>,
 }
 
+impl Tools {
+    /// The tools for `backend`, without those named in `disabled`.
+    fn new(backend: Backend, disabled: &[String]) -> Self {
+        let mut tool_router = Self::tool_router();
+        for name in disabled {
+            tool_router.remove_route(name);
+        }
+        Self { backend, tool_router }
+    }
+}
+
 #[derive(Debug, clap::Args)]
 pub struct McpArgs {
     /// Serve over HTTP at this address, for example 0.0.0.0:8080, instead of
@@ -67,19 +82,34 @@ pub struct McpArgs {
     /// such as a container name. Repeat for more.
     #[arg(long = "allow-host", requires = "listen")]
     allow_hosts: Vec<String>,
+    /// A tool not to offer, such as sweep_boxes when several agents share
+    /// one token. Repeat for more.
+    #[arg(long = "disable-tool", value_name = "TOOL")]
+    disabled: Vec<String>,
 }
 
 pub async fn run(context: Option<&str>, args: McpArgs) -> anyhow::Result<()> {
+    if let Some(error) = unknown_tools(&args.disabled) {
+        anyhow::bail!(error);
+    }
     match args.listen {
-        None => stdio(context).await,
-        Some(listen) => http(context, listen, args.allow_hosts).await,
+        None => stdio(context, &args.disabled).await,
+        Some(listen) => http(context, listen, args.allow_hosts, args.disabled).await,
     }
 }
 
+/// An error naming the first entry of `names` that is not a tool, if any.
+/// A misspelt name would otherwise leave the tool it meant to disable on offer.
+pub fn unknown_tools(names: &[String]) -> Option<String> {
+    let known: Vec<String> = Tools::tool_router().list_all().into_iter().map(|t| t.name.into_owned()).collect();
+    let unknown = names.iter().find(|name| !known.contains(name))?;
+    Some(format!("there is no tool {unknown}; the tools are {}", known.join(", ")))
+}
+
 /// Serves the tools over stdio with the selected context.
-async fn stdio(context: Option<&str>) -> anyhow::Result<()> {
+async fn stdio(context: Option<&str>, disabled: &[String]) -> anyhow::Result<()> {
     let api = Api::new(&resolve_context(context)?)?;
-    let tools = Tools { backend: Backend::Context(Arc::new(api)), tool_router: Tools::tool_router() };
+    let tools = Tools::new(Backend::Context(Arc::new(api)), disabled);
     let running = tools.serve(rmcp::transport::stdio()).await?;
     running.waiting().await?;
     Ok(())
@@ -90,7 +120,12 @@ async fn stdio(context: Option<&str>) -> anyhow::Result<()> {
 /// decides what the caller may do. Plain HTTP, so the token crosses the
 /// network between the caller and this server in the clear: listen on
 /// loopback or a private network only.
-async fn http(context: Option<&str>, listen: SocketAddr, extra_hosts: Vec<String>) -> anyhow::Result<()> {
+async fn http(
+    context: Option<&str>,
+    listen: SocketAddr,
+    extra_hosts: Vec<String>,
+    disabled: Vec<String>,
+) -> anyhow::Result<()> {
     let (base, fingerprint) = resolve_node(context)?;
     let mut hosts: Vec<String> = ["localhost", "127.0.0.1", "::1"].map(str::to_owned).into();
     if !listen.ip().is_unspecified() {
@@ -99,7 +134,7 @@ async fn http(context: Option<&str>, listen: SocketAddr, extra_hosts: Vec<String
     hosts.extend(extra_hosts);
     let node = (base.clone(), fingerprint.clone());
     let app = axum::Router::new()
-        .route_service("/mcp", http_service(base.clone(), fingerprint, hosts))
+        .route_service("/mcp", http_service(base.clone(), fingerprint, hosts, disabled))
         .route_layer(axum::middleware::from_fn_with_state(node, require_token));
     let listener = tokio::net::TcpListener::bind(listen).await.with_context(|| format!("cannot listen on {listen}"))?;
     eprintln!("[mcp] serving the box tools at http://{listen}/mcp for node {base}");
@@ -122,7 +157,12 @@ async fn require_token(
         .map(str::to_owned);
     let refuse = |status: u16, error: String| {
         let status = axum::http::StatusCode::from_u16(status).unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
-        (status, axum::Json(ErrorBody { error })).into_response()
+        let code = match status.as_u16() {
+            401 => "unauthorized",
+            403 => "forbidden",
+            _ => "failed",
+        };
+        (status, axum::Json(ErrorBody { error, code: Some(code.to_owned()) })).into_response()
     };
     let Some(token) = token else {
         return refuse(401, "send a Proxmox API token: Authorization: PVEAPIToken=USER@REALM!NAME=SECRET".into());
@@ -142,12 +182,14 @@ async fn require_token(
 }
 
 /// The MCP service over Streamable HTTP, stateless, so a gateway may send
-/// each call anywhere: tools for the node at `base`, a `Host` check against
-/// `allowed_hosts` to stop DNS rebinding, and JSON answers.
+/// each call anywhere: tools for the node at `base` without those in
+/// `disabled`, a `Host` check against `allowed_hosts` to stop DNS
+/// rebinding, and JSON answers.
 pub fn http_service(
     base: String,
     fingerprint: Option<String>,
     allowed_hosts: Vec<String>,
+    disabled: Vec<String>,
 ) -> StreamableHttpService<Tools, NeverSessionManager> {
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
@@ -157,7 +199,7 @@ pub fn http_service(
     StreamableHttpService::new(
         move || {
             let backend = Backend::Node { base: base.clone(), fingerprint: fingerprint.clone() };
-            Ok(Tools { backend, tool_router: Tools::tool_router() })
+            Ok(Tools::new(backend, &disabled))
         },
         Arc::new(NeverSessionManager::default()),
         config,
@@ -197,7 +239,7 @@ pub struct CreateParams {
     disk_gb: Option<u32>,
     /// OCI image with a tag, for example docker.io/library/debian:trixie. Default: the node's default image.
     image: Option<String>,
-    /// Proxmox node to create the box on. Default: the online node with the most free memory.
+    /// Proxmox node to create the box on. Default: the online node with the most free memory and least CPU load.
     node: Option<String>,
     /// Idle time before the box is deleted, for example 30m, 6h or 2d. Default 6h.
     ttl: Option<String>,
@@ -206,6 +248,21 @@ pub struct CreateParams {
     keep: bool,
     /// Any unique string. A retry with the same request_id returns the same box instead of making another.
     request_id: Option<String>,
+    /// Labels to find the box by later, for example {"project": "web"}.
+    labels: Option<BTreeMap<String, String>>,
+    /// User that exec, push_file and pull_file use when they name none. Default: root.
+    user: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListParams {
+    /// Only boxes with all of these labels.
+    labels: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct BoxList {
+    boxes: Vec<BoxInfo>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -215,34 +272,87 @@ pub struct BoxParams {
     target: String,
 }
 
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Deleted {
+    /// The box ID or name that was deleted.
+    deleted: String,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ExecParams {
     /// Box ID or name.
     #[serde(rename = "box")]
     target: String,
-    /// The command and its arguments, run directly, not through a shell. For shell syntax use ["sh", "-c", "..."].
-    argv: Vec<String>,
+    /// The command and its arguments, run directly, not through a shell. Give this or command.
+    argv: Option<Vec<String>>,
+    /// A shell command line, run with bash -lc (sh -lc without bash). Give this or argv.
+    command: Option<String>,
     /// Text given to the command on standard input. Default: none.
     stdin: Option<String>,
-    /// User name or uid in the box. Default: root.
+    /// User name or uid in the box. Default: the box's user, root unless create_box named one.
     user: Option<String>,
+    /// Working directory in the box. Default: /.
+    cwd: Option<String>,
+    /// Extra environment variables, for example {"RUST_LOG": "debug"}.
+    env: Option<BTreeMap<String, String>>,
     /// Stop the command after this many seconds; the exit code is then 124. Default: no limit.
     timeout_secs: Option<u64>,
+    /// Wait at most this long for the command, default 45 seconds, at most 600. A command still running then goes on as a job: read it with job_output. Gateways often stop a call after 60 seconds, so keep it lower behind one.
+    wait_secs: Option<u64>,
+    /// Start the command as a job and return at once, as wait_secs 0.
+    #[serde(default)]
+    background: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ExecResult {
-    /// The command's exit code; 124 when timeout_secs stopped it.
-    exit_code: i32,
+    /// "exited", "timed_out", "killed", "failed", or "running" when the command goes on as a job.
+    state: String,
+    /// The command's exit code; 124 when timeout_secs stopped it; null while it runs.
+    exit_code: Option<i32>,
     timed_out: bool,
     /// Standard output as UTF-8 (invalid bytes replaced), at most 1 MiB.
     stdout: String,
     /// Standard error as UTF-8 (invalid bytes replaced), at most 1 MiB.
     stderr: String,
-    /// Bytes of standard output left out past the 1 MiB limit.
+    /// Bytes of standard output not in this answer: past 1 MiB, or written after it.
     stdout_omitted: u64,
-    /// Bytes of standard error left out past the 1 MiB limit.
+    /// Bytes of standard error not in this answer.
     stderr_omitted: u64,
+    /// The job that ran the command, for job_output and kill_job. None on nodes before 0.7.
+    job: Option<String>,
+    /// Offsets for job_output to read on from.
+    stdout_next: u64,
+    stderr_next: u64,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct JobParams {
+    /// Box ID or name.
+    #[serde(rename = "box")]
+    target: String,
+    /// Job ID, from exec.
+    job: String,
+    /// Read standard output from here: stdout_next of the last answer. Default 0.
+    stdout_offset: Option<u64>,
+    /// Read standard error from here. Default 0.
+    stderr_offset: Option<u64>,
+    /// Wait up to this many seconds (at most 30) for new output or the end. Default 0.
+    wait_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct KillParams {
+    /// Box ID or name.
+    #[serde(rename = "box")]
+    target: String,
+    /// Job ID.
+    job: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct JobList {
+    jobs: Vec<JobInfo>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -258,7 +368,7 @@ pub struct PushParams {
     content_base64: Option<String>,
     /// Permission bits in octal, for example "755". Default "644".
     mode: Option<String>,
-    /// User name or uid in the box that writes and owns the file. Default: root.
+    /// User name or uid in the box that writes and owns the file. Default: the box's user.
     user: Option<String>,
     /// Create missing parent directories (mkdir -p). Default false.
     #[serde(default)]
@@ -298,7 +408,7 @@ pub struct PullParams {
     target: String,
     /// Absolute path of a regular file in the box; with archive, of a directory.
     path: String,
-    /// User name or uid in the box that reads the file. Default: root.
+    /// User name or uid in the box that reads the file. Default: the box's user.
     user: Option<String>,
     /// Read from this byte on. Default 0. A call returns at most 16 MiB; read larger files in ranges.
     offset: Option<u64>,
@@ -334,28 +444,108 @@ pub struct PullResult {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SweepParams {
-    /// Must be true: sweep deletes every box of this API token.
+    /// Must be true: sweep deletes every box of this API token, or with labels every box that has them.
     confirm: bool,
+    /// Only boxes with all of these labels.
+    labels: Option<BTreeMap<String, String>>,
 }
 
-/// A tool's answer: one JSON text block, or an error the agent sees as the
-/// tool failing.
-type Reply = Result<CallToolResult, String>;
-
-fn reply(value: &impl Serialize) -> Reply {
-    let block = ContentBlock::json(value).map_err(|e| e.message.to_string())?;
-    Ok(CallToolResult::success(vec![block]))
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ResizeParams {
+    /// Box ID or name.
+    #[serde(rename = "box")]
+    target: String,
+    /// CPU cores.
+    cpu: Option<u32>,
+    /// Memory in GB; counts against the memory quota.
+    mem_gb: Option<u32>,
+    /// Root disk in GB. Disks only grow.
+    disk_gb: Option<u32>,
 }
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CloneParams {
+    /// Box ID or name to copy.
+    #[serde(rename = "box")]
+    target: String,
+    /// Name of the new box.
+    name: Option<String>,
+    /// Copy the box as it was at this snapshot instead of as it is now.
+    snapshot: Option<String>,
+    /// Idle time before the new box is deleted, for example 6h. Default: the node's default.
+    ttl: Option<String>,
+    #[serde(default)]
+    keep: bool,
+    /// Labels of the new box. Default: the source's.
+    labels: Option<BTreeMap<String, String>>,
+    /// Any unique string; a retry with the same request_id returns the same box.
+    request_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SnapshotParams {
+    /// Box ID or name.
+    #[serde(rename = "box")]
+    target: String,
+    /// Snapshot name: 2 to 40 letters, digits, '-' and '_', starting with a letter.
+    name: String,
+    /// Optional note.
+    description: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SnapshotNameParams {
+    /// Box ID or name.
+    #[serde(rename = "box")]
+    target: String,
+    /// Snapshot name.
+    name: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SnapshotList {
+    snapshots: Vec<SnapshotInfo>,
+}
+
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Done {
+    /// What was done, in a few words.
+    done: String,
+}
+
+/// A tool's answer: the value as structured content with its JSON text, or
+/// an error the agent sees as the tool failing.
+type Reply<T> = Result<Json<T>, String>;
+
+/// How long `create_box` waits before it tells the agent to ask again:
+/// below the 60 seconds many gateways allow one call.
+const CREATE_WAIT: Duration = Duration::from_secs(45);
+
+/// Default and largest `wait_secs` of `exec`.
+const EXEC_WAIT: u64 = 45;
+const EXEC_WAIT_MAX: u64 = 600;
+
+/// Runs a shell command line as `exec`'s `command` does.
+const SHELL: &str = "if command -v bash >/dev/null 2>&1; then exec bash -lc \"$1\"; fi; exec sh -lc \"$1\"";
 
 #[tool_router]
 impl Tools {
-    /// Creates a box and waits until it runs. Returns its ID, name, node and lease.
-    #[tool]
-    async fn create_box(&self, context: RequestContext<RoleServer>, Parameters(p): Parameters<CreateParams>) -> Reply {
+    #[tool(description = "Creates a box and waits until it runs. Returns the box: id, name, node, status, \
+        cpu, mem_gb, disk_gb, labels and lease. If it takes longer than 45 seconds (pulling a new image can), \
+        the call fails with a message: call create_box again with the same request_id to get the box.")]
+    async fn create_box(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(p): Parameters<CreateParams>,
+    ) -> Result<Json<BoxInfo>, String> {
         let api = self.api(&context)?;
         let ttl_secs = p.ttl.as_deref().map(crate::cli::parse_duration).transpose()?;
         if p.keep && ttl_secs.is_some() {
             return Err("give ttl or keep, not both".into());
+        }
+        let labels = p.labels.unwrap_or_default();
+        if !labels.is_empty() || p.user.is_some() {
+            remote::require_node(&api, BOXES_SINCE, "labels and user").await.map_err(text)?;
         }
         let request = CreateRequest {
             request_id: p.request_id.unwrap_or_else(|| digest::random_hex(16)),
@@ -367,57 +557,146 @@ impl Tools {
             node: p.node,
             ttl_secs,
             keep: p.keep,
+            labels,
+            user: p.user,
         };
-        reply(&api.create(&request).await.map_err(text)?)
-    }
-
-    /// Lists the boxes of this API token on every node.
-    #[tool]
-    async fn list_boxes(&self, context: RequestContext<RoleServer>) -> Reply {
-        let api = self.api(&context)?;
-        reply(&api.list().await.map_err(text)?)
-    }
-
-    // Doc comments keep their line breaks in the description an agent sees;
-    // a string with `\` continuations does not.
-    #[tool(description = "Runs a command in a box and returns its exit code and output. \
-        A non-zero exit code is a result, not an error.")]
-    async fn exec(&self, context: RequestContext<RoleServer>, Parameters(p): Parameters<ExecParams>) -> Reply {
-        let api = self.api(&context)?;
-        let request = ExecRequest { argv: p.argv, user: p.user, timeout_secs: p.timeout_secs, tty: None };
-        let (stdin_tx, stdin_rx) = tokio::sync::mpsc::channel(1);
-        if let Some(stdin) = p.stdin {
-            // Room for one chunk: this never waits.
-            let _ = stdin_tx.try_send(remote::Input::Data(stdin.into_bytes()));
+        let request_id = request.request_id.clone();
+        let progress = Progress::new(&context);
+        // The create goes on in its own task when this call gives up, so a
+        // retry with the same request ID finds the box.
+        let mut task = tokio::spawn(async move { api.create(&request, |step| progress.send(step)).await });
+        match tokio::time::timeout(CREATE_WAIT, &mut task).await {
+            Ok(joined) => Ok(Json(joined.map_err(|e| e.to_string())?.map_err(text)?)),
+            Err(_) => Err(format!(
+                "the box is still being created after {}s (pulling a new image can take minutes); \
+                 call create_box again with request_id {request_id:?} to get it",
+                CREATE_WAIT.as_secs()
+            )),
         }
-        drop(stdin_tx);
-        let mut out = Captured::default();
-        let mut err = Captured::default();
-        let exit = remote::run_exec(&api, &p.target, &request, stdin_rx, |tag, data| {
-            if tag == STDOUT {
-                out.push(data)
-            } else {
-                err.push(data)
+    }
+
+    #[tool(description = "Lists this API token's boxes on every node, optionally only those with all of \
+        the given labels. Returns {boxes: [...]}.")]
+    async fn list_boxes(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(p): Parameters<ListParams>,
+    ) -> Result<Json<BoxList>, String> {
+        let api = self.api(&context)?;
+        let labels = p.labels.unwrap_or_default();
+        let boxes = api.list(&labels).await.map_err(text)?;
+        // Nodes before 0.7 ignore the filter.
+        Ok(Json(BoxList { boxes: boxes.into_iter().filter(|b| b.has_labels(&labels)).collect() }))
+    }
+
+    #[tool(description = "Who this token is, its quota and what it uses (boxes, memory, CPU, disk), the \
+        largest box allowed, the default image, the nodes with their free memory and CPU load, and what \
+        boxes cannot do. Read it before planning work.")]
+    async fn info(&self, context: RequestContext<RoleServer>) -> Result<Json<Info>, String> {
+        let api = self.api(&context)?;
+        remote::require_node(&api, BOXES_SINCE, "info").await.map_err(text)?;
+        Ok(Json(api.info().await.map_err(text)?))
+    }
+
+    #[tool(description = "Runs a command in a box: argv directly, or command as a shell line. Waits up to \
+        wait_secs (default 45) for it; a command still running then goes on as a job (state \"running\") \
+        whose output job_output reads. A non-zero exit code is a result, not an error. Returns {state, \
+        exit_code, timed_out, stdout, stderr, stdout_omitted, stderr_omitted, job, stdout_next, stderr_next}.")]
+    async fn exec(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(p): Parameters<ExecParams>,
+    ) -> Result<Json<ExecResult>, String> {
+        let api = self.api(&context)?;
+        let argv = match (p.argv, p.command) {
+            (Some(argv), None) if !argv.is_empty() => argv,
+            (None, Some(command)) => {
+                ["sh", "-c", SHELL, "proxbox-exec"].map(str::to_owned).into_iter().chain([command]).collect()
             }
-            Ok(())
-        })
-        .await
-        .map_err(text)?;
-        reply(&ExecResult {
-            exit_code: exit.code,
-            timed_out: exit.timed_out,
-            stdout: String::from_utf8_lossy(&out.kept).into_owned(),
-            stderr: String::from_utf8_lossy(&err.kept).into_owned(),
-            stdout_omitted: out.omitted,
-            stderr_omitted: err.omitted,
-        })
+            _ => return Err("give argv or command, not both or neither".into()),
+        };
+        let env = p.env.unwrap_or_default();
+        let request = ExecRequest { argv, user: p.user, timeout_secs: p.timeout_secs, tty: None, cwd: p.cwd, env };
+        if !remote::node_since(&api, BOXES_SINCE).await.map_err(text)? {
+            if request.cwd.is_some() || !request.env.is_empty() || p.background || p.wait_secs.is_some() {
+                return Err("the node runs proxbox before 0.7; cwd, env, background and wait_secs need 0.7".into());
+            }
+            return exec_streaming(&api, &p.target, request, p.stdin).await;
+        }
+        let job = api.start_job(&p.target, &JobRequest { exec: request, stdin: p.stdin }).await.map_err(text)?;
+        let wait = if p.background { 0 } else { p.wait_secs.unwrap_or(EXEC_WAIT).min(EXEC_WAIT_MAX) };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(wait);
+        // Wait for the end with reads past any output, at most 25 seconds
+        // each, so no one request to the node runs long.
+        let past = 1 << 62;
+        let mut state = job.state;
+        while state == JobState::Running {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now()).as_secs();
+            if left == 0 {
+                break;
+            }
+            state = api.job(&p.target, &job.id, past, past, left.min(25)).await.map_err(text)?.job.state;
+        }
+        let out = api.job(&p.target, &job.id, 0, 0, 0).await.map_err(text)?;
+        Ok(Json(exec_result(out)))
+    }
+
+    #[tool(description = "A job's state and output from the offsets given (stdout_next and stderr_next of \
+        the last answer). With wait_secs (at most 30) waits for new output or the end. Each stream keeps \
+        its last 8 MiB; an answer holds at most 1 MiB of each.")]
+    async fn job_output(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(p): Parameters<JobParams>,
+    ) -> Result<Json<JobOutput>, String> {
+        let api = self.api(&context)?;
+        let wait = p.wait_secs.unwrap_or(0).min(30);
+        let out = api
+            .job(&p.target, &p.job, p.stdout_offset.unwrap_or(0), p.stderr_offset.unwrap_or(0), wait)
+            .await
+            .map_err(text)?;
+        Ok(Json(out))
+    }
+
+    /// Lists the jobs this token started in a box, oldest first.
+    #[tool]
+    async fn list_jobs(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(p): Parameters<BoxParams>,
+    ) -> Result<Json<JobList>, String> {
+        let api = self.api(&context)?;
+        Ok(Json(JobList { jobs: api.jobs(&p.target).await.map_err(text)? }))
+    }
+
+    /// Stops a job's command: SIGTERM to its process group, SIGKILL 2 seconds later.
+    #[tool]
+    async fn kill_job(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(p): Parameters<KillParams>,
+    ) -> Result<Json<JobInfo>, String> {
+        let api = self.api(&context)?;
+        let mut info = api.kill_job(&p.target, &p.job).await.map_err(text)?;
+        let past = 1 << 62;
+        for _ in 0..3 {
+            if info.state != JobState::Running {
+                break;
+            }
+            info = api.job(&p.target, &p.job, past, past, 5).await.map_err(text)?.job;
+        }
+        Ok(Json(info))
     }
 
     #[tool(description = "Writes a file into a box. The file appears only after its size and SHA-256 \
         match, and replaces an existing file. One call carries at most 16 MiB; send a larger file in \
         parts with upload, offset and last. With extract, the content is a tar, tar.gz or tar.xz \
         archive unpacked into the directory path. Returns {path, size, sha256, file_size, complete}.")]
-    async fn push_file(&self, context: RequestContext<RoleServer>, Parameters(p): Parameters<PushParams>) -> Reply {
+    async fn push_file(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(p): Parameters<PushParams>,
+    ) -> Result<Json<PushResult>, String> {
         let api = self.api(&context)?;
         let bytes = match (p.content, p.content_base64) {
             (Some(content), None) => content.into_bytes(),
@@ -471,7 +750,7 @@ impl Tools {
             extract,
         };
         let sent = remote::send_file(&api, &p.target, &request, bytes.as_slice(), None).await.map_err(text)?;
-        reply(&PushResult { path: sent.path, size, sha256, file_size: sent.file_size, complete: last })
+        Ok(Json(PushResult { path: sent.path, size, sha256, file_size: sent.file_size, complete: last }))
     }
 
     #[tool(description = "Reads a regular file from a box, checked against its SHA-256. One call \
@@ -479,7 +758,11 @@ impl Tools {
         true. With archive, returns the directory path as a tar, tar.gz or tar.xz archive in base64. \
         Returns {path, offset, size, sha256, file_size, eof, mode, encoding, content}; content is \
         UTF-8 text or base64 as encoding says.")]
-    async fn pull_file(&self, context: RequestContext<RoleServer>, Parameters(p): Parameters<PullParams>) -> Reply {
+    async fn pull_file(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(p): Parameters<PullParams>,
+    ) -> Result<Json<PullResult>, String> {
         let api = self.api(&context)?;
         let archive = p.archive.as_deref().map(archive_format).transpose()?;
         let offset = p.offset.unwrap_or(0);
@@ -508,7 +791,7 @@ impl Tools {
             })?;
         let file_size = received.file_size.unwrap_or(offset + received.size);
         let (encoding, content) = encode(bytes, p.encoding.as_deref().unwrap_or("auto"))?;
-        reply(&PullResult {
+        Ok(Json(PullResult {
             path: p.path,
             offset,
             size: received.size,
@@ -518,25 +801,124 @@ impl Tools {
             mode: format!("{:o}", received.mode & 0o777),
             encoding: encoding.to_owned(),
             content,
-        })
+        }))
+    }
+
+    #[tool(description = "Changes a running box's CPU cores and memory, and grows its disk (disks only \
+        grow). Memory counts against the quota. Returns the box.")]
+    async fn resize_box(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(p): Parameters<ResizeParams>,
+    ) -> Result<Json<BoxInfo>, String> {
+        let api = self.api(&context)?;
+        remote::require_node(&api, BOXES_SINCE, "resize_box").await.map_err(text)?;
+        let request = ResizeRequest { cpu: p.cpu, mem_gb: p.mem_gb, disk_gb: p.disk_gb };
+        Ok(Json(api.resize(&p.target, &request).await.map_err(text)?))
+    }
+
+    #[tool(description = "Makes a new box with a full copy of a box's disk, as it is now or at a snapshot, \
+        on the same node: set up one box, then clone it instead of setting up each. Needs storage that \
+        can snapshot (LVM-thin, ZFS) for a running source. Returns the new box.")]
+    async fn clone_box(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(p): Parameters<CloneParams>,
+    ) -> Result<Json<BoxInfo>, String> {
+        let api = self.api(&context)?;
+        remote::require_node(&api, BOXES_SINCE, "clone_box").await.map_err(text)?;
+        let ttl_secs = p.ttl.as_deref().map(crate::cli::parse_duration).transpose()?;
+        let request = CloneRequest {
+            request_id: p.request_id.unwrap_or_else(|| digest::random_hex(16)),
+            name: p.name,
+            snapshot: p.snapshot,
+            ttl_secs,
+            keep: p.keep,
+            labels: p.labels,
+        };
+        Ok(Json(api.clone_box(&p.target, &request).await.map_err(text)?))
+    }
+
+    /// Lists a box's snapshots, oldest first.
+    #[tool]
+    async fn list_snapshots(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(p): Parameters<BoxParams>,
+    ) -> Result<Json<SnapshotList>, String> {
+        let api = self.api(&context)?;
+        remote::require_node(&api, BOXES_SINCE, "list_snapshots").await.map_err(text)?;
+        Ok(Json(SnapshotList { snapshots: api.snapshots(&p.target).await.map_err(text)? }))
+    }
+
+    /// Takes a snapshot of a box's disk and config, to roll back to or clone from later.
+    #[tool]
+    async fn snapshot_box(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(p): Parameters<SnapshotParams>,
+    ) -> Result<Json<SnapshotInfo>, String> {
+        let api = self.api(&context)?;
+        remote::require_node(&api, BOXES_SINCE, "snapshot_box").await.map_err(text)?;
+        let request = SnapshotRequest { name: p.name, description: p.description.unwrap_or_default() };
+        Ok(Json(api.snapshot(&p.target, &request).await.map_err(text)?))
+    }
+
+    /// Puts a box back to a snapshot; the box restarts, so running commands and jobs end.
+    #[tool]
+    async fn rollback_box(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(p): Parameters<SnapshotNameParams>,
+    ) -> Result<Json<BoxInfo>, String> {
+        let api = self.api(&context)?;
+        remote::require_node(&api, BOXES_SINCE, "rollback_box").await.map_err(text)?;
+        Ok(Json(api.rollback(&p.target, &p.name).await.map_err(text)?))
+    }
+
+    /// Deletes a snapshot of a box.
+    #[tool]
+    async fn delete_snapshot(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(p): Parameters<SnapshotNameParams>,
+    ) -> Result<Json<Done>, String> {
+        let api = self.api(&context)?;
+        remote::require_node(&api, BOXES_SINCE, "delete_snapshot").await.map_err(text)?;
+        api.delete_snapshot(&p.target, &p.name).await.map_err(text)?;
+        Ok(Json(Done { done: format!("deleted snapshot {} of {}", p.name, p.target) }))
     }
 
     /// Deletes a box and its disk.
     #[tool]
-    async fn delete_box(&self, context: RequestContext<RoleServer>, Parameters(p): Parameters<BoxParams>) -> Reply {
+    async fn delete_box(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(p): Parameters<BoxParams>,
+    ) -> Result<Json<Deleted>, String> {
         let api = self.api(&context)?;
         api.delete(&p.target).await.map_err(text)?;
-        reply(&serde_json::json!({ "deleted": p.target }))
+        Ok(Json(Deleted { deleted: p.target }))
     }
 
-    /// Deletes every box of this API token on every node, and nothing else.
-    #[tool]
-    async fn sweep_boxes(&self, context: RequestContext<RoleServer>, Parameters(p): Parameters<SweepParams>) -> Reply {
+    #[tool(description = "Deletes every box of this API token on every node, or with labels only the boxes \
+        that have all of them, and nothing else. Needs confirm: true. Several agents may share one token: \
+        prefer labels or delete_box.")]
+    async fn sweep_boxes(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(p): Parameters<SweepParams>,
+    ) -> Result<Json<SweepResult>, String> {
         if !p.confirm {
             return Err("sweep deletes every box of this token; call it with confirm: true".into());
         }
         let api = self.api(&context)?;
-        reply(&api.sweep().await.map_err(text)?)
+        let labels = p.labels.unwrap_or_default();
+        if !labels.is_empty() {
+            // A node before 0.7 would ignore the labels and delete every box.
+            remote::require_node(&api, BOXES_SINCE, "sweep_boxes with labels").await.map_err(text)?;
+        }
+        Ok(Json(api.sweep(&labels).await.map_err(text)?))
     }
 }
 
@@ -544,12 +926,92 @@ impl Tools {
 #[tool_handler(
     router = self.tool_router,
     name = "proxbox",
-    instructions = "Disposable Linux boxes (unprivileged LXC containers) on Proxmox VE. Create a box, run \
-commands in it with exec, move files with push_file and pull_file, and delete it when done. A box is \
-deleted after it has been idle for its lease (6 hours by default); every call on it renews the lease. \
-Boxes reach the internet but not the Proxmox nodes or private networks."
+    instructions = "Disposable Linux boxes (unprivileged LXC containers) on Proxmox VE. Read info first for \
+quota and limits. Create a box, run commands in it with exec (long ones go on as jobs: job_output), move \
+files with push_file and pull_file, and delete it when done. Set a box up once, then clone_box it, or \
+snapshot_box it before risky work. Label boxes to find and sweep your own: several agents may share one \
+token. A box is deleted after it has been idle for its lease (6 hours by default); every call on it, and \
+every running job, renews the lease. Boxes reach the internet but not the Proxmox nodes or private networks."
 )]
 impl ServerHandler for Tools {}
+
+/// Runs `request` over the exec WebSocket, as nodes before 0.7 need.
+async fn exec_streaming(api: &Api, target: &str, request: ExecRequest, stdin: Option<String>) -> Reply<ExecResult> {
+    let (stdin_tx, stdin_rx) = tokio::sync::mpsc::channel(1);
+    if let Some(stdin) = stdin {
+        // Room for one chunk: this never waits.
+        let _ = stdin_tx.try_send(remote::Input::Data(stdin.into_bytes()));
+    }
+    drop(stdin_tx);
+    let mut out = Captured::default();
+    let mut err = Captured::default();
+    let exit = remote::run_exec(api, target, &request, stdin_rx, |tag, data| {
+        if tag == STDOUT {
+            out.push(data)
+        } else {
+            err.push(data)
+        }
+        Ok(())
+    })
+    .await
+    .map_err(text)?;
+    Ok(Json(ExecResult {
+        state: if exit.timed_out { "timed_out" } else { "exited" }.to_owned(),
+        exit_code: Some(exit.code),
+        timed_out: exit.timed_out,
+        stdout_next: out.kept.len() as u64,
+        stderr_next: err.kept.len() as u64,
+        stdout: String::from_utf8_lossy(&out.kept).into_owned(),
+        stderr: String::from_utf8_lossy(&err.kept).into_owned(),
+        stdout_omitted: out.omitted,
+        stderr_omitted: err.omitted,
+        job: None,
+    }))
+}
+
+/// `exec`'s answer from a job's state and output.
+fn exec_result(out: JobOutput) -> ExecResult {
+    let state =
+        serde_json::to_value(out.job.state).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+    // Bytes the stream has that this answer does not hold.
+    let missing = |offset: u64, next: u64, end: u64| end.saturating_sub(next.saturating_sub(offset));
+    ExecResult {
+        state,
+        exit_code: out.job.exit_code,
+        timed_out: out.job.state == JobState::TimedOut,
+        stdout_omitted: missing(out.stdout_offset, out.stdout_next, out.stdout_end),
+        stderr_omitted: missing(out.stderr_offset, out.stderr_next, out.stderr_end),
+        stdout_next: out.stdout_next,
+        stderr_next: out.stderr_next,
+        stdout: out.stdout,
+        stderr: out.stderr,
+        job: Some(out.job.id),
+    }
+}
+
+/// Sends MCP progress notifications for a call whose client asked for them.
+#[derive(Clone)]
+struct Progress {
+    peer: rmcp::Peer<RoleServer>,
+    token: Option<rmcp::model::ProgressToken>,
+    step: Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl Progress {
+    fn new(context: &RequestContext<RoleServer>) -> Self {
+        Self { peer: context.peer.clone(), token: context.meta.get_progress_token(), step: Arc::default() }
+    }
+
+    fn send(&self, message: &str) {
+        let Some(token) = self.token.clone() else { return };
+        let n = self.step.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let param = ProgressNotificationParam::new(token, f64::from(n)).with_message(message);
+        let peer = self.peer.clone();
+        tokio::spawn(async move {
+            let _ = peer.notify_progress(param).await;
+        });
+    }
+}
 
 /// Output of one stream: the first `MAX_OUTPUT` bytes, and a count of the
 /// rest.

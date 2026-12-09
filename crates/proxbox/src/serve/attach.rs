@@ -33,6 +33,10 @@ const ARGV_LIMIT: usize = 1 << 20;
 /// Time a cancelled or timed-out command gets after SIGTERM before SIGKILL.
 const KILL_GRACE: Duration = Duration::from_secs(2);
 
+/// Shell script for `cwd`: change to `$1`, then run the rest of the
+/// arguments as the command.
+const CD_THEN_EXEC: &str = r#"cd "$1" || exit 125; shift; exec "$@""#;
+
 /// Checks an exec request before anything runs.
 pub fn validate(request: &ExecRequest) -> Result<(), WorkerError> {
     let invalid = |m: &str| Err(err(ErrorKind::Invalid, m.to_owned()));
@@ -42,8 +46,12 @@ pub fn validate(request: &ExecRequest) -> Result<(), WorkerError> {
     if request.argv.iter().any(|a| a.contains('\0')) {
         return invalid("arguments must not contain NUL bytes");
     }
-    if request.argv.iter().map(|a| a.len() + 1).sum::<usize>() > ARGV_LIMIT {
-        return invalid("the command line is longer than 1 MiB");
+    // `env` and `cwd` reach `lxc-attach` as arguments too, so they count.
+    let size = request.argv.iter().map(|a| a.len() + 1).sum::<usize>()
+        + request.env.iter().map(|(name, value)| name.len() + value.len() + 2).sum::<usize>()
+        + request.cwd.as_ref().map_or(0, |cwd| cwd.len() + CD_THEN_EXEC.len() + 2);
+    if size > ARGV_LIMIT {
+        return invalid("the command line, environment and cwd together pass 1 MiB");
     }
     if let Some(user) = &request.user {
         let ok = !user.is_empty()
@@ -56,6 +64,26 @@ pub fn validate(request: &ExecRequest) -> Result<(), WorkerError> {
     }
     if request.timeout_secs == Some(0) {
         return invalid("timeout must be at least 1 second");
+    }
+    if let Some(cwd) = &request.cwd
+        && (!cwd.starts_with('/') || cwd.contains('\0') || cwd.len() > 4096)
+    {
+        return invalid("cwd must be an absolute path in the box");
+    }
+    if request.env.len() > 64 {
+        return invalid("give at most 64 environment variables");
+    }
+    for (name, value) in &request.env {
+        let name_ok = !name.is_empty()
+            && name.len() <= 128
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !name_ok {
+            return invalid("environment variable names are letters, digits and '_', not starting with a digit");
+        }
+        if value.contains('\0') || value.len() > 65_536 {
+            return invalid("environment values must not contain NUL bytes or pass 64 KiB");
+        }
     }
     if let Some(tty) = &request.tty {
         if tty.rows == 0 || tty.cols == 0 {
@@ -97,7 +125,15 @@ pub async fn run(
         .args(["-v", &format!("USER={}", user.name)])
         .args(["-v", &format!("LOGNAME={}", user.name)])
         .args(["-v", &format!("TERM={term}")])
-        .arg("--")
+        .args(request.env.iter().flat_map(|(name, value)| ["-v".to_owned(), format!("{name}={value}")]))
+        .arg("--");
+    // lxc-attach has no option for the working directory, so a shell in
+    // the box changes to it first. The directory and the command are
+    // arguments to that shell, never part of its script.
+    if let Some(cwd) = &request.cwd {
+        command.args(["/bin/sh", "-c", CD_THEN_EXEC, "proxbox-cwd", cwd.as_str()]);
+    }
+    command
         .args(&request.argv)
         .env_clear()
         // lxc-attach starts the command in the box directory with the same
@@ -143,14 +179,14 @@ pub async fn run(
             // lxc-attach reports a command killed by a signal as 128 plus
             // the signal, like a shell.
             let code = status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
-            return Ok(WorkerReply::Exited { code, timed_out: false });
+            return Ok(WorkerReply::Exited { code, timed_out: false, cancelled: false });
         }
         () = timeout => true,
         _ = cancel => false,
     };
     stop_group(group).await;
     let _ = child.wait().await;
-    Ok(WorkerReply::Exited { code: TIMED_OUT_CODE, timed_out: stopped })
+    Ok(WorkerReply::Exited { code: TIMED_OUT_CODE, timed_out: stopped, cancelled: !stopped })
 }
 
 /// Sends SIGTERM to the exec's process group, gives it `KILL_GRACE`, then
@@ -200,7 +236,7 @@ mod tests {
             argv: argv.iter().map(|s| (*s).to_owned()).collect(),
             user: user.map(str::to_owned),
             timeout_secs,
-            tty: None,
+            ..ExecRequest::default()
         }
     }
 

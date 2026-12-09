@@ -273,18 +273,19 @@ fn become_user(user: &BoxUser) -> Result<(), WorkerError> {
         }
     }
     if user.uid != 0 {
-        let effective =
-            effective_caps().map_err(|e| err(ErrorKind::Failed, format!("cannot read capabilities: {e}")))?;
-        if effective != 0 {
-            return Err(err(ErrorKind::Failed, format!("the file helper still holds capabilities ({effective:#x})")));
+        let held = held_caps().map_err(|e| err(ErrorKind::Failed, format!("cannot read capabilities: {e}")))?;
+        if held != 0 {
+            return Err(err(ErrorKind::Failed, format!("the file helper still holds capabilities ({held:#x})")));
         }
     }
     Ok(())
 }
 
-/// This process's effective capability set. Read with `capget`, as the
-/// box's `/proc` does not show processes outside the box.
-fn effective_caps() -> io::Result<u64> {
+/// This process's effective and permitted capability sets, OR-ed. The
+/// permitted set counts too: a process can make any permitted capability
+/// effective again. Read with `capget`, as the box's `/proc` does not show
+/// processes outside the box.
+fn held_caps() -> io::Result<u64> {
     #[repr(C)]
     struct Header {
         version: u32,
@@ -292,7 +293,7 @@ fn effective_caps() -> io::Result<u64> {
     }
     #[repr(C)]
     #[derive(Default, Clone, Copy)]
-    #[allow(dead_code)] // the kernel fills every field; only `effective` is read
+    #[allow(dead_code)] // the kernel fills every field; `inheritable` is not read
     struct Data {
         effective: u32,
         permitted: u32,
@@ -305,7 +306,8 @@ fn effective_caps() -> io::Result<u64> {
     if unsafe { libc::syscall(libc::SYS_capget, &raw mut header, data.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(u64::from(data[0].effective) | (u64::from(data[1].effective) << 32))
+    let set = |low: u32, high: u32| u64::from(low) | (u64::from(high) << 32);
+    Ok(set(data[0].effective, data[1].effective) | set(data[0].permitted, data[1].permitted))
 }
 
 fn push(request: &PushRequest, data: UnixStream) -> Result<Transferred, WorkerError> {

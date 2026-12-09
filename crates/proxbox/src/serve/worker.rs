@@ -8,7 +8,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use proxbox_api::meta::{self, BoxMeta};
 use proxbox_api::pve::{Pve, PveError, Resource, segment};
-use proxbox_api::types::{BoxInfo, CreateRequest, ExecRequest, FIREWALL_GROUP, POOL, PullRequest, PushRequest, TAG};
+use proxbox_api::types::{
+    BoxInfo, CloneRequest, CreateRequest, ExecRequest, FIREWALL_GROUP, NodeStatus, POOL, PullRequest, PushRequest,
+    ResizeRequest, TAG,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
@@ -17,7 +20,7 @@ use super::attach;
 use super::boxfs::{self, BoxNs, Transferred};
 use super::cluster::{self, CreateLock, Reservation};
 use super::fdpass::{self, FdInbox};
-use super::ipc::{ErrorKind, WorkerError, WorkerOp, WorkerReply, err};
+use super::ipc::{ErrorKind, SnapshotAction, WorkerError, WorkerOp, WorkerReply, err};
 use super::lease::{Activity, Seen};
 use crate::settings::Settings;
 use crate::{firewall, paths};
@@ -58,6 +61,7 @@ struct Owned {
 }
 
 /// What a create finds under the cluster lock.
+#[allow(clippy::large_enum_variant)] // one per create, moved out at once
 enum Slot {
     /// The box an earlier attempt of the same request made.
     Existing(Resource),
@@ -92,6 +96,7 @@ impl Worker {
     pub async fn handle(&self, id: u64, op: WorkerOp) -> Result<WorkerReply, WorkerError> {
         match op {
             WorkerOp::Create { owner, request } => self.create(&owner, &request).await.map(WorkerReply::Created),
+            WorkerOp::Image { image } => self.prepare_image(image).await.map(|()| WorkerReply::Done),
             WorkerOp::Delete { vmid } => self.delete(vmid).await.map(|()| WorkerReply::Deleted),
             WorkerOp::Exec { vmid, request } => self.exec(id, vmid, &request).await,
             WorkerOp::Push { vmid, request } => self.push(id, vmid, request).await.map(transferred),
@@ -104,20 +109,53 @@ impl Worker {
             }
             WorkerOp::Members => cluster::members(&self.node).map(WorkerReply::Members).map_err(WorkerError::from),
             WorkerOp::Place => self.place().await.map(|node| WorkerReply::Placed { node }),
+            WorkerOp::Nodes => self.nodes().await.map(WorkerReply::Nodes),
+            WorkerOp::Resize { owner, vmid, request } => {
+                self.resize(&owner, vmid, &request).await.map(WorkerReply::Created)
+            }
+            WorkerOp::Clone { owner, vmid, request } => {
+                self.clone_box(&owner, vmid, &request).await.map(WorkerReply::Created)
+            }
+            WorkerOp::Snapshot { vmid, action } => self.snapshot(vmid, action).await.map(|()| WorkerReply::Done),
         }
     }
 
-    /// The online node with the most free memory. The local node wins a tie,
-    /// so a cluster of one never forwards.
-    async fn place(&self) -> Result<String, WorkerError> {
+    /// The nodes of the cluster with their CPU and memory use.
+    async fn nodes(&self) -> Result<Vec<NodeStatus>, WorkerError> {
         let nodes: Vec<Resource> = self.pve.get("/cluster/resources", &[("type", "node".into())]).await?;
-        let free = |r: &Resource| r.maxmem.unwrap_or(0).saturating_sub(r.mem.unwrap_or(0));
-        nodes
+        let gb = |bytes: Option<u64>| bytes.unwrap_or(0) as f64 / f64::from(1u32 << 30);
+        let mut out: Vec<NodeStatus> = nodes
             .iter()
-            .filter(|r| r.kind == "node" && r.status.as_deref() == Some("online"))
-            .filter_map(|r| r.node.as_ref().map(|name| (free(r), *name == self.node, name)))
-            .max()
-            .map(|(_, _, name)| name.clone())
+            .filter(|r| r.kind == "node")
+            .filter_map(|r| {
+                let name = r.node.clone()?;
+                Some(NodeStatus {
+                    name,
+                    online: r.status.as_deref() == Some("online"),
+                    cpus: r.maxcpu.map_or(0, |c| c as u32),
+                    cpu_load: r.cpu.unwrap_or(0.0),
+                    mem_gb: gb(r.maxmem),
+                    mem_free_gb: gb(r.maxmem.map(|m| m.saturating_sub(r.mem.unwrap_or(0)))),
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    /// The online node with the most free memory, weighted by how much of
+    /// its CPU is idle, so a node busy with builds gets fewer new boxes.
+    /// The local node wins a tie, so a cluster of one never forwards.
+    async fn place(&self) -> Result<String, WorkerError> {
+        let score = |n: &NodeStatus| n.mem_free_gb * (1.0 - n.cpu_load.clamp(0.0, 0.95));
+        self.nodes()
+            .await?
+            .into_iter()
+            .filter(|n| n.online)
+            .max_by(|a, b| {
+                score(a).total_cmp(&score(b)).then_with(|| (a.name == self.node).cmp(&(b.name == self.node)))
+            })
+            .map(|n| n.name)
             .ok_or_else(|| err(ErrorKind::Failed, "Proxmox lists no online node"))
     }
 
@@ -126,7 +164,8 @@ impl Worker {
         let kind = if request.tty.is_some() { fdpass::Kind::Terminal } else { fdpass::Kind::Pipe };
         let stdio = self.fds.take(id, 3, kind).await?;
         attach::validate(request)?;
-        let user = self.open_box(vmid).await?.user(request.user.as_deref()).await?;
+        let (ns, meta) = self.open_box(vmid).await?;
+        let user = ns.user(request.user.as_deref().or(meta.user.as_deref())).await?;
         let (stop, cancel) = oneshot::channel();
         self.execs.lock().unwrap_or_else(|e| e.into_inner()).insert(id, stop);
         eprintln!("[exec] VMID {vmid} as {}: {}", user.name, request.argv.first().map_or("", String::as_str));
@@ -139,10 +178,11 @@ impl Worker {
         result
     }
 
-    async fn push(&self, id: u64, vmid: u32, request: PushRequest) -> Result<Transferred, WorkerError> {
+    async fn push(&self, id: u64, vmid: u32, mut request: PushRequest) -> Result<Transferred, WorkerError> {
         let data = self.data_socket(id).await?;
         boxfs::check_box_path(&request.path)?;
-        let ns = self.open_box(vmid).await?;
+        let (ns, meta) = self.open_box(vmid).await?;
+        request.user = request.user.or(meta.user);
         let hold = self.activity.hold(vmid);
         self.renew(vmid).await;
         let done = ns.push(request, data).await;
@@ -153,10 +193,11 @@ impl Worker {
         Ok(done)
     }
 
-    async fn pull(&self, id: u64, vmid: u32, request: PullRequest) -> Result<Transferred, WorkerError> {
+    async fn pull(&self, id: u64, vmid: u32, mut request: PullRequest) -> Result<Transferred, WorkerError> {
         let data = self.data_socket(id).await?;
         boxfs::check_box_path(&request.path)?;
-        let ns = self.open_box(vmid).await?;
+        let (ns, meta) = self.open_box(vmid).await?;
+        request.user = request.user.or(meta.user);
         let hold = self.activity.hold(vmid);
         self.renew(vmid).await;
         let done = ns.pull(request, data).await;
@@ -250,9 +291,9 @@ impl Worker {
         Ok(socket)
     }
 
-    /// The namespaces of a running box on this node.
-    async fn open_box(&self, vmid: u32) -> Result<BoxNs, WorkerError> {
-        self.local_box(vmid).await?;
+    /// The namespaces of a running box on this node, and its metadata.
+    async fn open_box(&self, vmid: u32) -> Result<(BoxNs, BoxMeta), WorkerError> {
+        let meta = self.local_box(vmid).await?;
         #[derive(Deserialize)]
         struct Current {
             status: String,
@@ -270,7 +311,7 @@ impl Worker {
             .and_then(|p| u32::try_from(p).ok())
             .filter(|&p| p > 1)
             .ok_or_else(|| err(ErrorKind::Failed, format!("Proxmox reports no PID for running box VMID {vmid}")))?;
-        BoxNs::open(vmid, pid)
+        Ok((BoxNs::open(vmid, pid)?, meta))
     }
 
     async fn create(&self, owner: &str, request: &CreateRequest) -> Result<BoxInfo, WorkerError> {
@@ -328,6 +369,8 @@ impl Worker {
             lease_until: now + i64::try_from(plan.ttl_secs).unwrap_or(i64::MAX / 2),
             keep: request.keep,
             ttl_secs: plan.ttl_secs,
+            labels: request.labels.clone(),
+            user: request.user.clone(),
         };
 
         let hostname = plan.hostname.unwrap_or_else(|| format!("box-{id}"));
@@ -359,10 +402,12 @@ impl Worker {
         // other quota checks read is a cache, and it can miss the new box for
         // a few seconds. Checks count a reservation once its box is listed,
         // as that box; deleting the box removes it, or it expires. It goes
-        // at once only when the task failed and Proxmox removed what it made.
-        // An unanswered request or a task still running may yet make the
-        // container, so that reservation stays too.
-        if let Err(PveError::Task { .. }) = &created
+        // at once only when Proxmox refused (`PveError::refused`) and the
+        // VMID is still free. An unanswered request, a 5xx answer or a task
+        // still running may yet make the container, so that reservation
+        // stays until it expires.
+        if let Err(e) = &created
+            && e.refused()
             && matches!(self.pve.id_is_free(vmid).await, Ok(true))
         {
             cluster::release(vmid);
@@ -488,6 +533,12 @@ impl Worker {
         if !(60..=30 * 86_400).contains(&ttl_secs) {
             return invalid("ttl must be between 1 minute and 30 days".into());
         }
+        validate_labels(&request.labels).map_err(|m| err(ErrorKind::Invalid, m))?;
+        if let Some(user) = &request.user
+            && !valid_user(user)
+        {
+            return invalid("user must be a user name or a numeric uid".into());
+        }
         Ok(Plan { image, hostname: request.name.clone(), ttl_secs })
     }
 
@@ -587,8 +638,9 @@ impl Worker {
         Ok(())
     }
 
-    /// Checks that `vmid` is a box (pool, tag and metadata) on this node.
-    async fn local_box(&self, vmid: u32) -> Result<(), WorkerError> {
+    /// Checks that `vmid` is a box (pool, tag and metadata) on this node and
+    /// returns its metadata.
+    async fn local_box(&self, vmid: u32) -> Result<BoxMeta, WorkerError> {
         let guests = self.pve.guests().await?;
         let resource = guests
             .into_iter()
@@ -601,10 +653,8 @@ impl Worker {
         if node != self.node {
             return Err(err(ErrorKind::Invalid, format!("VMID {vmid} is on node {node}; send the request there")));
         }
-        if meta_of(&self.pve.lxc_config(&node, vmid).await?).is_none() {
-            return Err(err(ErrorKind::Invalid, format!("VMID {vmid} has no proxbox metadata")));
-        }
-        Ok(())
+        meta_of(&self.pve.lxc_config(&node, vmid).await?)
+            .ok_or_else(|| err(ErrorKind::Invalid, format!("VMID {vmid} has no proxbox metadata")))
     }
 
     /// Stops (if running) and removes a container with its disks, and the
@@ -620,6 +670,261 @@ impl Worker {
         let upid: String = self.pve.delete(&base, &query).await?;
         self.pve.wait_task(node, &upid, Duration::from_secs(300)).await?;
         cluster::release(vmid);
+        Ok(())
+    }
+
+    /// Pulls the image a create will use, so the front can report that step
+    /// on its own. `None` is the default image.
+    async fn prepare_image(&self, image: Option<String>) -> Result<(), WorkerError> {
+        let image = image.unwrap_or_else(|| self.settings.default_image.clone());
+        if !valid_image(&image) {
+            return Err(err(ErrorKind::Invalid, format!("image {image:?} must be a registry reference with a tag")));
+        }
+        self.ensure_image(&image).await.map(drop)
+    }
+
+    /// Changes the CPU cores and memory of a running box, and grows its
+    /// disk. Memory counts against the owner's quota as for create.
+    async fn resize(&self, owner: &str, vmid: u32, request: &ResizeRequest) -> Result<BoxInfo, WorkerError> {
+        let s = &self.settings;
+        let invalid = |m: String| Err(err(ErrorKind::Invalid, m));
+        if request.cpu.is_none() && request.mem_gb.is_none() && request.disk_gb.is_none() {
+            return invalid("give cpu, mem_gb or disk_gb".into());
+        }
+        if let Some(cpu) = request.cpu
+            && !(1..=s.max_cpu).contains(&cpu)
+        {
+            return invalid(format!("cpu must be between 1 and {}", s.max_cpu));
+        }
+        if let Some(mem) = request.mem_gb
+            && !(1..=s.max_mem_gb).contains(&mem)
+        {
+            return invalid(format!("memory must be between 1 and {} GB", s.max_mem_gb));
+        }
+        if let Some(disk) = request.disk_gb
+            && !(1..=s.max_disk_gb).contains(&disk)
+        {
+            return invalid(format!("disk must be between 1 and {} GB", s.max_disk_gb));
+        }
+        self.local_box(vmid).await?;
+        let base = format!("/nodes/{}/lxc/{vmid}", segment(&self.node));
+        let config = self.pve.lxc_config(&self.node, vmid).await?;
+        if let Some(disk) = request.disk_gb {
+            let now = disk_gb(&config);
+            if disk < now {
+                return invalid(format!("the disk is {now} GB; disks only grow"));
+            }
+            if disk > now {
+                let upid: String = self
+                    .pve
+                    .put(&format!("{base}/resize"), &[("disk", "rootfs".into()), ("size", format!("{disk}G"))])
+                    .await?;
+                self.pve.wait_task(&self.node, &upid, Duration::from_secs(600)).await?;
+            }
+        }
+        let mut form = Vec::new();
+        if let Some(cpu) = request.cpu {
+            form.push(("cores", cpu.to_string()));
+        }
+        if let Some(mem) = request.mem_gb {
+            // The memory quota is checked under the create lock, so a
+            // create on another node cannot use the same room meanwhile.
+            let lock = CreateLock::acquire().await?;
+            let owned = self.owned_by(owner).await?;
+            let others_mb: u64 = owned.iter().filter(|o| o.resource.vmid != Some(vmid)).map(|o| o.memory_mb).sum();
+            let pending_mb: u64 = cluster::reservations(unix_now())?
+                .iter()
+                .filter(|r| r.owner == owner && !owned.iter().any(|o| o.resource.vmid == Some(r.vmid)))
+                .map(|r| u64::from(r.mem_gb) * 1024)
+                .sum();
+            let used_gb = (others_mb + pending_mb).div_ceil(1024);
+            let limit = u64::from(s.max_mem_gb_per_token);
+            if used_gb + u64::from(mem) > limit {
+                drop(lock);
+                return Err(err(
+                    ErrorKind::Quota,
+                    format!(
+                        "{owner} has {used_gb} GB of memory in other boxes; {mem} GB here would pass the limit of {limit} GB"
+                    ),
+                ));
+            }
+            let _: Value = self.pve.put(&format!("{base}/config"), &[("memory", (mem * 1024).to_string())]).await?;
+            drop(lock);
+        }
+        if !form.is_empty() {
+            let _: Value = self.pve.put(&format!("{base}/config"), &form).await?;
+        }
+        eprintln!("[resize] VMID {vmid}: {request:?}");
+        self.box_info(vmid).await
+    }
+
+    /// A new box with a full copy of box `vmid`'s disk, now or at a
+    /// snapshot, on this node. Counted against the quota like a create.
+    async fn clone_box(&self, owner: &str, vmid: u32, request: &CloneRequest) -> Result<BoxInfo, WorkerError> {
+        let source = self.local_box(vmid).await?;
+        let config = self.pve.lxc_config(&self.node, vmid).await?;
+        // Proxmox makes a full clone of a running container only from a
+        // snapshot, so a clone of the box as it is now takes one for the
+        // copy and deletes it after.
+        let running = request.snapshot.is_none() && self.pve.lxc_status(&self.node, vmid).await? == "running";
+        if let Some(snapshot) = &request.snapshot
+            && !valid_snapshot_name(snapshot)
+        {
+            return Err(err(ErrorKind::Invalid, format!("{snapshot:?} is not a snapshot name")));
+        }
+        // The new box asks for what the source has, so the quota and
+        // request checks of create apply unchanged.
+        let like = CreateRequest {
+            request_id: request.request_id.clone(),
+            name: request.name.clone(),
+            cpu: config.get("cores").and_then(number).map_or(1, |n| n as u32),
+            mem_gb: config.get("memory").and_then(number).map_or(1, |mb| (mb as u32).div_ceil(1024)),
+            disk_gb: disk_gb(&config).max(1),
+            image: Some(source.image.clone()),
+            node: None,
+            ttl_secs: request.ttl_secs,
+            keep: request.keep,
+            labels: request.labels.clone().unwrap_or_else(|| source.labels.clone()),
+            user: source.user.clone(),
+        };
+        let plan = self.validate(&like)?;
+        let lock = CreateLock::acquire().await?;
+        let now = unix_now();
+        let slot = tokio::time::timeout(CreateLock::HOLD, self.reserve_slot(owner, &like, now)).await;
+        drop(lock);
+        let newid = match slot {
+            Err(_) => return Err(err(ErrorKind::Failed, "the quota check took too long; retry")),
+            Ok(Err(e)) => return Err(e),
+            Ok(Ok(Slot::Existing(resource))) => return self.finish_existing(resource).await,
+            Ok(Ok(Slot::Reserved(newid))) => newid,
+        };
+        let id = meta::new_id();
+        let box_meta = BoxMeta {
+            v: meta::VERSION,
+            id: id.clone(),
+            owner: owner.to_owned(),
+            request_id: like.request_id.clone(),
+            image: source.image.clone(),
+            created: now,
+            lease_until: now + i64::try_from(plan.ttl_secs).unwrap_or(i64::MAX / 2),
+            keep: like.keep,
+            ttl_secs: plan.ttl_secs,
+            labels: like.labels.clone(),
+            user: like.user.clone(),
+        };
+        let mut form = vec![
+            ("newid", newid.to_string()),
+            ("hostname", plan.hostname.unwrap_or_else(|| format!("box-{id}"))),
+            ("pool", POOL.into()),
+            ("full", "1".into()),
+            ("storage", self.settings.rootfs_storage.clone()),
+            ("description", box_meta.to_line()),
+        ];
+        let temporary = running.then(|| format!("proxbox-clone-{newid}"));
+        if let Some(snapshot) = request.snapshot.as_ref().or(temporary.as_ref()) {
+            form.push(("snapname", snapshot.clone()));
+        }
+        eprintln!("[clone] box {} (VMID {vmid}) to box {id} as VMID {newid} for {owner}", source.id);
+        let snapshots = format!("/nodes/{}/lxc/{vmid}/snapshot", segment(&self.node));
+        let cloned = async {
+            if let Some(name) = &temporary {
+                let form = [("snapname", name.clone()), ("description", "for a proxbox clone; deleted after".into())];
+                let upid: String = self.pve.post(&snapshots, &form).await?;
+                self.pve.wait_task(&self.node, &upid, Duration::from_secs(600)).await?;
+            }
+            let upid: String =
+                self.pve.post(&format!("/nodes/{}/lxc/{vmid}/clone", segment(&self.node)), &form).await?;
+            self.pve.wait_task(&self.node, &upid, Duration::from_secs(1800)).await
+        }
+        .await;
+        // The snapshot goes once the clone is done or Proxmox refused it. After
+        // a timeout or a 5xx answer the clone may still be reading it, so it
+        // stays, and the box's owner can delete it with the snapshot commands.
+        if let Some(name) = &temporary {
+            if cloned.as_ref().err().is_none_or(PveError::refused) {
+                let deleted = async {
+                    let upid: String = self.pve.delete(&format!("{snapshots}/{}", segment(name)), &[]).await?;
+                    self.pve.wait_task(&self.node, &upid, Duration::from_secs(600)).await
+                }
+                .await;
+                if let Err(e) = deleted {
+                    eprintln!("[clone] cannot delete snapshot {name} of VMID {vmid}: {e}");
+                }
+            } else {
+                eprintln!("[clone] keeping snapshot {name} of VMID {vmid}: the clone's outcome is not known");
+            }
+        }
+        // As for a create: the reservation goes at once only when Proxmox
+        // refused and the VMID is still free.
+        if let Err(e) = &cloned
+            && e.refused()
+            && matches!(self.pve.id_is_free(newid).await, Ok(true))
+        {
+            cluster::release(newid);
+        }
+        cloned?;
+        // A clone copies the description, so set this box's own line; the
+        // tag came with the copy only if Proxmox kept it.
+        let base = format!("/nodes/{}/lxc/{newid}", segment(&self.node));
+        let _: Value = self.pve.put(&format!("{base}/config"), &[("description", box_meta.to_line())]).await?;
+        let tagged = self
+            .pve
+            .lxc_config(&self.node, newid)
+            .await?
+            .get("tags")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.split([';', ',', ' ']).any(|tag| tag == TAG));
+        if let Err(e) = self.finish_setup(&self.node, newid, tagged, false).await {
+            eprintln!("[clone] box {id} did not start; removing VMID {newid}: {}", e.message);
+            if let Err(cleanup) = self.destroy(&self.node, newid).await {
+                eprintln!("[clone] cannot remove VMID {newid}: {}", cleanup.message);
+            }
+            return Err(e);
+        }
+        self.box_info(newid).await
+    }
+
+    async fn snapshot(&self, vmid: u32, action: SnapshotAction) -> Result<(), WorkerError> {
+        self.local_box(vmid).await?;
+        let base = format!("/nodes/{}/lxc/{vmid}/snapshot", segment(&self.node));
+        let name = match &action {
+            SnapshotAction::Create { name, .. }
+            | SnapshotAction::Rollback { name }
+            | SnapshotAction::Delete { name } => name,
+        };
+        if !valid_snapshot_name(name) {
+            return Err(err(
+                ErrorKind::Invalid,
+                format!(
+                    "{name:?} is not a snapshot name: 2 to 40 letters, digits, '-' and '_', starting with a letter"
+                ),
+            ));
+        }
+        let upid: String = match &action {
+            SnapshotAction::Create { name, description } => {
+                if description.len() > 1024 || description.contains('\0') {
+                    return Err(err(ErrorKind::Invalid, "the description is longer than 1 KiB"));
+                }
+                let form = [("snapname", name.clone()), ("description", description.clone())];
+                self.pve.post(&base, &form).await?
+            }
+            SnapshotAction::Rollback { name } => {
+                self.pve.post(&format!("{base}/{}/rollback", segment(name)), &[]).await?
+            }
+            SnapshotAction::Delete { name } => self.pve.delete(&format!("{base}/{}", segment(name)), &[]).await?,
+        };
+        self.pve.wait_task(&self.node, &upid, Duration::from_secs(1800)).await?;
+        if let SnapshotAction::Rollback { .. } = action {
+            // The rollback stops the box and puts back the config of that
+            // time, lease included: start it and give it a full lease.
+            if self.pve.lxc_status(&self.node, vmid).await? != "running" {
+                let start: String =
+                    self.pve.post(&format!("/nodes/{}/lxc/{vmid}/status/start", segment(&self.node)), &[]).await?;
+                self.pve.wait_task(&self.node, &start, Duration::from_secs(120)).await?;
+            }
+            self.renew(vmid).await;
+        }
+        eprintln!("[snapshot] VMID {vmid}: {action:?}");
         Ok(())
     }
 
@@ -653,7 +958,69 @@ pub fn box_info(m: &BoxMeta, vmid: u32, node: &str, config: &HashMap<String, Val
         image: m.image.clone(),
         created: m.created,
         lease_until: (!m.keep).then_some(m.lease_until),
+        ttl_secs: m.ttl(),
+        cpu: config.get("cores").and_then(number).map_or(0, |n| n as u32),
+        mem_gb: config.get("memory").and_then(number).map_or(0, |mb| (mb as u32).div_ceil(1024)),
+        disk_gb: disk_gb(config),
+        labels: m.labels.clone(),
+        user: m.user.clone(),
     }
+}
+
+/// A config value Proxmox sends as a number or a numeric string.
+fn number(value: &Value) -> Option<f64> {
+    value.as_f64().or_else(|| value.as_str().and_then(|s| s.parse().ok()))
+}
+
+/// Size of the root disk in GB, from `rootfs: local-lvm:vm-100-disk-0,size=12G`.
+fn disk_gb(config: &HashMap<String, Value>) -> u32 {
+    let rootfs = config.get("rootfs").and_then(Value::as_str).unwrap_or_default();
+    let Some(size) = rootfs.split(',').find_map(|part| part.strip_prefix("size=")) else { return 0 };
+    let (digits, unit) = size.split_at(size.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(size.len()));
+    let n: f64 = digits.parse().unwrap_or(0.0);
+    let gb = match unit {
+        "T" => n * 1024.0,
+        "M" => n / 1024.0,
+        "K" => n / (1024.0 * 1024.0),
+        _ => n,
+    };
+    gb.ceil() as u32
+}
+
+/// Labels: at most 32, keys 1 to 63 of `a-z`, `0-9`, `.`, `_`, `-` and `/`,
+/// values at most 255 printable characters.
+pub fn validate_labels(labels: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+    if labels.len() > 32 {
+        return Err("give at most 32 labels".into());
+    }
+    for (key, value) in labels {
+        let key_ok = !key.is_empty()
+            && key.len() <= 63
+            && key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-/".contains(&b));
+        if !key_ok {
+            return Err(format!("label key {key:?} must be 1 to 63 of a-z, 0-9, '.', '_', '-' and '/'"));
+        }
+        if value.len() > 255 || value.chars().any(char::is_control) {
+            return Err(format!("the value of label {key} must be at most 255 printable characters"));
+        }
+    }
+    Ok(())
+}
+
+/// A user name or numeric uid, as `exec --user` takes it.
+pub fn valid_user(user: &str) -> bool {
+    !user.is_empty()
+        && user.len() <= 32
+        && !user.starts_with('-')
+        && user.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// A Proxmox snapshot name: 2 to 40 of letters, digits, `-` and `_`,
+/// starting with a letter.
+pub fn valid_snapshot_name(name: &str) -> bool {
+    (2..=40).contains(&name.len())
+        && name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// The proxbox metadata in a container config, if any.

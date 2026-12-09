@@ -36,6 +36,13 @@ impl PveError {
             _ => None,
         }
     }
+
+    /// Proxmox answered and surely did nothing: a failed task, or a 4xx
+    /// answer. A 5xx answer leaves the outcome open: it can come from a
+    /// proxy while the request still runs behind it.
+    pub fn refused(&self) -> bool {
+        matches!(self, Self::Task { .. }) || self.status().is_some_and(|s| (400..500).contains(&s))
+    }
 }
 
 #[derive(Clone)]
@@ -58,6 +65,10 @@ pub struct Resource {
     pub tags: Option<String>,
     pub maxmem: Option<u64>,
     pub mem: Option<u64>,
+    /// CPU threads (nodes) or cores (guests).
+    pub maxcpu: Option<f64>,
+    /// Share of `maxcpu` in use, 0 to 1.
+    pub cpu: Option<f64>,
 }
 
 impl Resource {

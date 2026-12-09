@@ -42,17 +42,29 @@ enum Command {
         /// Print JSON.
         #[arg(long)]
         json: bool,
+        /// Only boxes with this label, as key=value. Repeat for more.
+        #[arg(long = "label", value_name = "KEY=VALUE", value_parser = cli::parse_label)]
+        labels: Vec<(String, String)>,
     },
     /// Delete a box by ID or name.
     Delete {
         /// Box ID or name.
         id: String,
     },
-    /// Delete every box of your token.
+    /// Delete every box of your token, or with --label only some.
     Sweep {
         /// Do not ask first.
         #[arg(long, short)]
         yes: bool,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+        /// Only boxes with this label, as key=value. Repeat for more.
+        #[arg(long = "label", value_name = "KEY=VALUE", value_parser = cli::parse_label)]
+        labels: Vec<(String, String)>,
+    },
+    /// Show the context, your token, its quota use and the nodes.
+    Info {
         /// Print JSON.
         #[arg(long)]
         json: bool,
@@ -64,15 +76,47 @@ enum Command {
     Shell {
         /// Box ID or name.
         id: String,
-        /// User name or uid in the box. Default: root.
+        /// User name or uid in the box. Default: the box's user.
         #[arg(long)]
         user: Option<String>,
+    },
+    /// List the background jobs (`exec -d`) in a box.
+    Jobs {
+        /// Box ID or name.
+        id: String,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a background job's output; with -f follow it to the end and
+    /// exit with the job's exit code.
+    Logs {
+        /// Box ID or name.
+        id: String,
+        /// Job ID.
+        job: String,
+        #[arg(short = 'f', long)]
+        follow: bool,
+    },
+    /// Stop a background job.
+    Kill {
+        /// Box ID or name.
+        id: String,
+        /// Job ID.
+        job: String,
     },
     /// Copy a local file, a directory (-r) or an archive's contents
     /// (--extract) into a box.
     Push(remote::PushArgs),
     /// Copy a file, or a directory (-r), out of a box.
     Pull(remote::PullArgs),
+    /// Change a box's CPU and memory, or grow its disk.
+    Resize(cli::ResizeArgs),
+    /// Make a new box with a copy of another box's disk.
+    Clone(cli::CloneArgs),
+    /// Take, list, roll back to and delete snapshots of a box.
+    #[command(subcommand)]
+    Snapshot(cli::SnapshotCommand),
     /// Set up proxbox on this Proxmox cluster (run once, as root, on any node).
     Init(init::InitArgs),
     /// Serve the box tools to an MCP client: over stdio with the current
@@ -108,13 +152,20 @@ async fn run() -> ExitCode {
     let result = match args.command {
         Command::Login(login) => cli::login(login).await,
         Command::Create(create) => cli::create(context, create).await,
-        Command::List { json } => cli::list(context, json).await,
+        Command::List { json, labels } => cli::list(context, json, labels).await,
         Command::Delete { id } => cli::delete(context, &id).await,
-        Command::Sweep { yes, json } => cli::sweep(context, yes, json).await,
+        Command::Sweep { yes, json, labels } => cli::sweep(context, yes, json, labels).await,
+        Command::Info { json } => cli::info(context, json).await,
         Command::Exec(exec) => return exit_code(remote::exec(context, exec).await),
         Command::Shell { id, user } => return exit_code(remote::shell(context, id, user).await),
+        Command::Jobs { id, json } => remote::jobs(context, &id, json).await,
+        Command::Logs { id, job, follow } => return exit_code(remote::logs(context, &id, &job, follow).await),
+        Command::Kill { id, job } => remote::kill(context, &id, &job).await,
         Command::Push(push) => remote::push(context, push).await,
         Command::Pull(pull) => remote::pull(context, pull).await,
+        Command::Resize(resize) => cli::resize(context, resize).await,
+        Command::Clone(clone) => cli::clone(context, clone).await,
+        Command::Snapshot(command) => cli::snapshot(context, command).await,
         Command::Init(init) => init::run(&init),
         Command::Mcp(args) => mcp::run(context, args).await,
         Command::Serve => serve::run().await,

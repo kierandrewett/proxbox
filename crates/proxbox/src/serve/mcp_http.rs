@@ -20,7 +20,11 @@ pub fn service(
     settings: &Settings,
 ) -> StreamableHttpService<Tools, NeverSessionManager> {
     let base = format!("https://{}", SocketAddr::new(loopback(listen.ip()), listen.port()));
-    crate::mcp::http_service(base, Some(fingerprint.to_owned()), allowed_hosts(node, &settings.mcp_allowed_hosts))
+    let hosts = allowed_hosts(node, &settings.mcp_allowed_hosts);
+    if let Some(error) = crate::mcp::unknown_tools(&settings.mcp_disabled_tools) {
+        eprintln!("[mcp] mcp_disabled_tools: {error}");
+    }
+    crate::mcp::http_service(base, Some(fingerprint.to_owned()), hosts, settings.mcp_disabled_tools.clone())
 }
 
 /// The address this node's own API answers on: loopback for a wildcard

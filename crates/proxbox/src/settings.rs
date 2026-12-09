@@ -35,6 +35,11 @@ pub struct Settings {
     /// refuse unknown fields, can still read it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub mcp_allowed_hosts: Vec<String>,
+    /// MCP tools `/mcp` does not offer, such as `sweep_boxes` behind a
+    /// gateway many agents share one token through. Left out of the file
+    /// when empty, as above.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mcp_disabled_tools: Vec<String>,
 }
 
 impl Default for Settings {
@@ -53,6 +58,7 @@ impl Default for Settings {
             max_boxes_per_token: 10,
             max_mem_gb_per_token: 64,
             mcp_allowed_hosts: Vec::new(),
+            mcp_disabled_tools: Vec::new(),
         }
     }
 }

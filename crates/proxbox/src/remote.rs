@@ -15,7 +15,8 @@ use futures_util::{SinkExt, StreamExt};
 use nix::sys::termios::{self, SetArg, Termios};
 use proxbox_api::pve::segment;
 use proxbox_api::types::{
-    Archive, ExecRequest, FILES_SINCE, PullRequest, PushRequest, STDERR, STDOUT, StreamEvent, TTY_SINCE, Tty,
+    Archive, BOXES_SINCE, ExecRequest, FILES_SINCE, JobRequest, JobState, PullRequest, PushRequest, STDERR, STDOUT,
+    StreamEvent, TTY_SINCE, Tty,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -225,7 +226,8 @@ async fn receive_into(
 pub struct ExecArgs {
     /// Box ID or name.
     id: String,
-    /// User name or uid in the box. Default: root.
+    /// User name or uid in the box. Default: the box's user, root unless
+    /// the box was made with --user.
     #[arg(long)]
     user: Option<String>,
     /// Kill the command after this many seconds and exit with 124.
@@ -239,6 +241,16 @@ pub struct ExecArgs {
     /// the command.
     #[arg(short = 'i', long)]
     interactive: bool,
+    /// Working directory in the box.
+    #[arg(short = 'w', long, value_name = "DIR")]
+    cwd: Option<String>,
+    /// Environment variable for the command, as NAME=VALUE. Repeat for more.
+    #[arg(short = 'e', long = "env", value_name = "NAME=VALUE", value_parser = crate::cli::parse_label)]
+    env: Vec<(String, String)>,
+    /// Start the command as a background job and print its ID. Read its
+    /// output with `proxbox logs`; it keeps running when this returns.
+    #[arg(short = 'd', long, conflicts_with = "tty")]
+    detach: bool,
     /// The command and its arguments, run directly (not through a shell).
     /// Everything from the command on belongs to it, so `--` is optional.
     #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true, value_name = "COMMAND")]
@@ -251,17 +263,48 @@ const LOGIN_SHELL: &str = "if command -v bash >/dev/null 2>&1; then exec bash -l
 /// `proxbox shell`: a login shell on a terminal in the box.
 pub async fn shell(context: Option<&str>, id: String, user: Option<String>) -> anyhow::Result<i32> {
     let command = ["sh", "-c", LOGIN_SHELL].map(str::to_owned).into();
-    exec(context, ExecArgs { id, user, timeout: None, tty: true, interactive: true, command }).await
+    let args = ExecArgs {
+        id,
+        user,
+        timeout: None,
+        tty: true,
+        interactive: true,
+        cwd: None,
+        env: Vec::new(),
+        detach: false,
+        command,
+    };
+    exec(context, args).await
 }
 
 /// Runs a command in a box and returns its exit code. Standard input goes
 /// to the command; its output comes back on the matching local stream, or
-/// all on standard output with a terminal.
+/// all on standard output with a terminal. With `--detach` it starts a job
+/// instead and returns at once.
 pub async fn exec(context: Option<&str>, args: ExecArgs) -> anyhow::Result<i32> {
     let _ = args.interactive;
     let api = Api::new(&resolve_context(context)?)?;
+    if args.cwd.is_some() || !args.env.is_empty() || args.detach {
+        require_node(&api, BOXES_SINCE, "--cwd, --env and --detach").await?;
+    }
     let tty = if args.tty { Some(terminal(&api).await?) } else { None };
-    let request = ExecRequest { argv: args.command, user: args.user, timeout_secs: args.timeout, tty: tty.clone() };
+    let request = ExecRequest {
+        argv: args.command,
+        user: args.user,
+        timeout_secs: args.timeout,
+        tty: tty.clone(),
+        cwd: args.cwd,
+        env: args.env.into_iter().collect(),
+    };
+    if args.detach {
+        let job = api.start_job(&args.id, &JobRequest { exec: request, stdin: None }).await?;
+        ui::success(&format!("Started job {} in {}", job.id, args.id));
+        ui::next(&format!("proxbox logs -f {} {}", args.id, job.id));
+        if !ui::stdout_is_terminal() {
+            ui::data(&job.id);
+        }
+        return Ok(0);
+    }
 
     // A plain thread reads stdin: a blocked read there cannot keep the
     // process alive once the command has finished.
@@ -321,13 +364,26 @@ async fn terminal(api: &Api) -> anyhow::Result<Tty> {
 /// what needs it. Older nodes ignore request fields they do not know, so
 /// a request that relies on one must not reach them.
 pub async fn require_node(api: &Api, since: (u32, u32), feature: &str) -> anyhow::Result<()> {
-    let node: serde_json::Value = api.get("/api/v1/version").await?;
-    let version = node.get("version").and_then(serde_json::Value::as_str).unwrap_or("0.0.0");
-    let mut parts = version.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
-    if (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) < since {
+    let version = node_version(api).await?;
+    if !at_least(&version, since) {
         bail!("the node runs proxbox {version}; {feature} needs {}.{} or later there", since.0, since.1);
     }
     Ok(())
+}
+
+/// True when the node runs proxbox `since` or later.
+pub async fn node_since(api: &Api, since: (u32, u32)) -> anyhow::Result<bool> {
+    Ok(at_least(&node_version(api).await?, since))
+}
+
+async fn node_version(api: &Api) -> anyhow::Result<String> {
+    let node: serde_json::Value = api.get("/api/v1/version").await?;
+    Ok(node.get("version").and_then(serde_json::Value::as_str).unwrap_or("0.0.0").to_owned())
+}
+
+fn at_least(version: &str, since: (u32, u32)) -> bool {
+    let mut parts = version.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= since
 }
 
 /// Rows and columns of the terminal on stdout or stdin.
@@ -584,6 +640,84 @@ fn unpack_here(archive: &Path, dir: &Path) -> anyhow::Result<()> {
     tar.set_preserve_mtime(true);
     tar.set_overwrite(true);
     tar.unpack(dir).with_context(|| format!("cannot unpack into {}", dir.display()))
+}
+
+/// `proxbox jobs BOX`: the background jobs in a box.
+pub async fn jobs(context: Option<&str>, id: &str, json: bool) -> anyhow::Result<()> {
+    let api = Api::new(&resolve_context(context)?)?;
+    require_node(&api, BOXES_SINCE, "jobs").await?;
+    let jobs = api.jobs(id).await?;
+    if json {
+        ui::data(&serde_json::to_string_pretty(&jobs)?);
+        return Ok(());
+    }
+    if jobs.is_empty() {
+        ui::hint(&format!("No jobs in {id}."));
+        ui::next(&format!("proxbox exec -d {id} make"));
+        return Ok(());
+    }
+    let rows: Vec<Vec<ui::Cell>> = jobs
+        .iter()
+        .map(|j| {
+            let (text, tone) = match (j.state, j.exit_code) {
+                (JobState::Running, _) => ("● running".to_owned(), ui::Tone::Good),
+                (JobState::Exited, Some(0)) => ("exited 0".to_owned(), ui::Tone::Dim),
+                (JobState::Exited, code) => (format!("exited {}", code.unwrap_or(-1)), ui::Tone::Warn),
+                (state, _) => (format!("{state:?}").to_lowercase(), ui::Tone::Bad),
+            };
+            vec![
+                ui::Cell::new(&j.id, ui::Tone::Accent),
+                ui::Cell::new(text, tone),
+                ui::Cell::new(j.argv.join(" "), ui::Tone::Plain),
+            ]
+        })
+        .collect();
+    ui::table(&["JOB", "STATE", "COMMAND"], &rows);
+    Ok(())
+}
+
+/// `proxbox logs BOX JOB`: the output a job kept, on the matching local
+/// streams. With `follow`, keeps reading until the job ends, then exits
+/// with its exit code.
+pub async fn logs(context: Option<&str>, id: &str, job: &str, follow: bool) -> anyhow::Result<i32> {
+    let api = Api::new(&resolve_context(context)?)?;
+    require_node(&api, BOXES_SINCE, "logs").await?;
+    let (mut stdout, mut stderr) = (0, 0);
+    loop {
+        let out = api.job(id, job, stdout, stderr, if follow { 25 } else { 0 }).await?;
+        if out.stdout_offset > stdout || out.stderr_offset > stderr {
+            ui::warning("older output was dropped; the node keeps the last 8 MiB of each stream");
+        }
+        write_out(&mut std::io::stdout().lock(), out.stdout.as_bytes())?;
+        write_out(&mut std::io::stderr().lock(), out.stderr.as_bytes())?;
+        (stdout, stderr) = (out.stdout_next, out.stderr_next);
+        let more = out.stdout_next > out.stdout_offset || out.stderr_next > out.stderr_offset;
+        if out.job.state != JobState::Running && !more {
+            return Ok(out.job.exit_code.unwrap_or(255));
+        }
+        if !follow && !more {
+            return Ok(0);
+        }
+    }
+}
+
+/// `proxbox kill BOX JOB`: stops a job's command.
+pub async fn kill(context: Option<&str>, id: &str, job: &str) -> anyhow::Result<()> {
+    let api = Api::new(&resolve_context(context)?)?;
+    require_node(&api, BOXES_SINCE, "kill").await?;
+    let mut info = api.kill_job(id, job).await?;
+    // The command gets SIGTERM, then SIGKILL 2 seconds later; wait for the
+    // end, reading past any output.
+    let past = 1 << 62;
+    for _ in 0..3 {
+        if info.state != JobState::Running {
+            break;
+        }
+        info = api.job(id, job, past, past, 5).await?.job;
+    }
+    let state = format!("{:?}", info.state).to_lowercase();
+    ui::success(&format!("Stopped job {} in {id} ({state})", info.id));
+    Ok(())
 }
 
 /// The first text event from the node.

@@ -13,6 +13,7 @@ mod fdpass;
 mod forward;
 pub mod front;
 pub mod ipc;
+mod jobs;
 mod lease;
 mod mcp_http;
 mod stream;

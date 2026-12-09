@@ -28,6 +28,12 @@ pub struct BoxMeta {
     /// `ttl()` works it out for them.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub ttl_secs: u64,
+    /// Labels the creator gave the box. Since 0.7.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub labels: std::collections::BTreeMap<String, String>,
+    /// User for commands and files that name none. Since 0.7.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -138,6 +144,8 @@ mod tests {
             lease_until: 1_700_021_600,
             keep: false,
             ttl_secs: 21_600,
+            labels: std::collections::BTreeMap::new(),
+            user: None,
         }
     }
 

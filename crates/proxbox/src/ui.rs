@@ -259,6 +259,9 @@ pub fn elapsed(d: Duration) -> String {
 /// State shared between an activity and its spinner task.
 struct Shared {
     message: String,
+    /// The step under way, such as "pulling the image", shown after the
+    /// message.
+    step: std::sync::Mutex<String>,
     stopped: AtomicBool,
     done: AtomicU64,
     total: AtomicU64,
@@ -278,6 +281,7 @@ pub fn activity(message: impl Into<String>) -> Activity {
     let spinning = capable(Stream::Err);
     let shared = Arc::new(Shared {
         message: message.clone(),
+        step: std::sync::Mutex::default(),
         stopped: AtomicBool::new(false),
         done: AtomicU64::new(0),
         total: AtomicU64::new(0),
@@ -307,6 +311,10 @@ pub fn activity(message: impl Into<String>) -> Activity {
 fn spinner_line(shared: &Shared, frame: &str, took: Duration) -> String {
     let message = &shared.message;
     let mut tail = Vec::new();
+    let step = shared.step.lock().map(|s| s.clone()).unwrap_or_default();
+    if !step.is_empty() {
+        tail.push(step);
+    }
     let total = shared.total.load(Ordering::Relaxed);
     let done = shared.done.load(Ordering::Relaxed);
     if total > 0 {
@@ -333,6 +341,18 @@ impl Activity {
     /// A handle that counts bytes from another task.
     pub fn counter(&self) -> Counter {
         Counter(self.shared.clone())
+    }
+
+    /// Shows the step under way after the message; without a spinner,
+    /// prints it on its own line.
+    pub fn step(&self, text: &str) {
+        let text = clean(text);
+        if !self.spinning {
+            eprintln!("  {text}...");
+        }
+        if let Ok(mut step) = self.shared.step.lock() {
+            *step = text;
+        }
     }
 
     /// Ends the line with `✓ text · elapsed`.

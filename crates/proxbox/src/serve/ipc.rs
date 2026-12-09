@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context;
-use proxbox_api::types::{BoxInfo, CreateRequest, ExecRequest, PullRequest, PushRequest};
+use proxbox_api::types::{
+    BoxInfo, CloneRequest, CreateRequest, ExecRequest, NodeStatus, PullRequest, PushRequest, ResizeRequest,
+};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -74,6 +76,46 @@ pub enum WorkerOp {
     Members,
     /// The online node with the most free memory, for a new box.
     Place,
+    /// Every node with its CPU and memory use.
+    Nodes,
+    /// Pulls an image into the image storage, ahead of a create, so the
+    /// front can report that step. `None` is the default image.
+    Image {
+        image: Option<String>,
+    },
+    /// Changes a box's CPU cores and memory and grows its disk.
+    Resize {
+        owner: String,
+        vmid: u32,
+        request: ResizeRequest,
+    },
+    /// A new box for `owner` with a copy of box `vmid`'s disk.
+    Clone {
+        owner: String,
+        vmid: u32,
+        request: CloneRequest,
+    },
+    Snapshot {
+        vmid: u32,
+        action: SnapshotAction,
+    },
+}
+
+/// What to do with a box's snapshots.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum SnapshotAction {
+    Create {
+        name: String,
+        description: String,
+    },
+    /// Puts the box back to the snapshot and starts it again.
+    Rollback {
+        name: String,
+    },
+    Delete {
+        name: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -90,6 +132,9 @@ pub enum WorkerReply {
     Exited {
         code: i32,
         timed_out: bool,
+        /// A `Cancel` stopped the command, not its own exit or the timeout.
+        #[serde(default)]
+        cancelled: bool,
     },
     Transferred {
         path: String,
@@ -104,6 +149,9 @@ pub enum WorkerReply {
     Placed {
         node: String,
     },
+    Nodes(Vec<NodeStatus>),
+    /// An action finished that returns nothing.
+    Done,
 }
 
 /// Why a worker request failed. `kind` lets the front choose an HTTP status.

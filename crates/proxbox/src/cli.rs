@@ -11,8 +11,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use proxbox_api::pve::segment;
 use proxbox_api::tls;
-use proxbox_api::types::{BoxInfo, CreateRequest, DEFAULT_PORT, ErrorBody, SweepResult, WhoAmI};
+use proxbox_api::types::{
+    BOXES_SINCE, BoxInfo, CloneRequest, CreateEvent, CreateRequest, DEFAULT_PORT, ErrorBody, Info, JobInfo, JobOutput,
+    JobRequest, NDJSON, ResizeRequest, SnapshotInfo, SnapshotRequest, SweepRequest, SweepResult, WhoAmI,
+};
 use reqwest::{Method, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -175,6 +179,134 @@ impl Api {
             request = request.json(body);
         }
         let response = request.send().await.with_context(|| format!("cannot reach {}", self.base))?;
+        Self::answer(response, &url).await
+    }
+
+    pub async fn get<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<T> {
+        self.send(Method::GET, path, None::<&()>).await
+    }
+
+    /// Creates a box. `on_step` gets each step a node from 0.7 reports;
+    /// older nodes answer at the end only.
+    pub async fn create(&self, request: &CreateRequest, on_step: impl Fn(&str)) -> anyhow::Result<BoxInfo> {
+        let url = format!("{}/api/v1/boxes", self.base);
+        let response = self
+            .http
+            .post(&url)
+            .header("Authorization", &self.authorization)
+            .header("Accept", format!("{NDJSON}, application/json"))
+            .json(request)
+            .send()
+            .await
+            .with_context(|| format!("cannot reach {}", self.base))?;
+        let streamed = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with(NDJSON));
+        if !streamed {
+            return Self::answer(response, &url).await;
+        }
+        let mut response = response;
+        let mut pending = Vec::new();
+        while let Some(chunk) = response.chunk().await.context("the node stopped answering")? {
+            pending.extend_from_slice(&chunk);
+            while let Some(end) = pending.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = pending.drain(..=end).collect();
+                match serde_json::from_slice::<CreateEvent>(&line)? {
+                    CreateEvent::Progress { message, .. } => on_step(&message),
+                    CreateEvent::Created { info } => return Ok(info),
+                    CreateEvent::Error { error, code } => {
+                        let status = code.as_deref().map_or(500, proxbox_api::types::error_status);
+                        return Err(HttpStatus { status, message: error }.into());
+                    }
+                }
+            }
+        }
+        bail!("the node ended the create without an answer; list your boxes, it may exist")
+    }
+
+    /// The boxes with every label in `labels`.
+    pub async fn list(&self, labels: &BTreeMap<String, String>) -> anyhow::Result<Vec<BoxInfo>> {
+        let query = {
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            for (key, value) in labels {
+                query.append_pair("label", &format!("{key}={value}"));
+            }
+            query.finish()
+        };
+        self.get(&if query.is_empty() { "/api/v1/boxes".to_owned() } else { format!("/api/v1/boxes?{query}") }).await
+    }
+
+    pub async fn delete(&self, key: &str) -> anyhow::Result<()> {
+        self.send::<serde_json::Value>(Method::DELETE, &box_path(key, ""), None::<&()>).await.map(drop)
+    }
+
+    /// Deletes every box of the token, or with labels only those with all
+    /// of them.
+    pub async fn sweep(&self, labels: &BTreeMap<String, String>) -> anyhow::Result<SweepResult> {
+        let request = SweepRequest { labels: labels.clone() };
+        self.send(Method::POST, "/api/v1/sweep", Some(&request)).await
+    }
+
+    pub async fn info(&self) -> anyhow::Result<Info> {
+        self.get("/api/v1/info").await
+    }
+
+    pub async fn resize(&self, key: &str, request: &ResizeRequest) -> anyhow::Result<BoxInfo> {
+        self.send(Method::POST, &box_path(key, "resize"), Some(request)).await
+    }
+
+    pub async fn clone_box(&self, key: &str, request: &CloneRequest) -> anyhow::Result<BoxInfo> {
+        self.send(Method::POST, &box_path(key, "clone"), Some(request)).await
+    }
+
+    pub async fn snapshots(&self, key: &str) -> anyhow::Result<Vec<SnapshotInfo>> {
+        self.get(&box_path(key, "snapshots")).await
+    }
+
+    pub async fn snapshot(&self, key: &str, request: &SnapshotRequest) -> anyhow::Result<SnapshotInfo> {
+        self.send(Method::POST, &box_path(key, "snapshots"), Some(request)).await
+    }
+
+    pub async fn rollback(&self, key: &str, name: &str) -> anyhow::Result<BoxInfo> {
+        let action = format!("snapshots/{}/rollback", segment(name));
+        self.send(Method::POST, &box_path(key, &action), None::<&()>).await
+    }
+
+    pub async fn delete_snapshot(&self, key: &str, name: &str) -> anyhow::Result<()> {
+        let action = format!("snapshots/{}", segment(name));
+        self.send::<serde_json::Value>(Method::DELETE, &box_path(key, &action), None::<&()>).await.map(drop)
+    }
+
+    pub async fn start_job(&self, key: &str, request: &JobRequest) -> anyhow::Result<JobInfo> {
+        self.send(Method::POST, &box_path(key, "jobs"), Some(request)).await
+    }
+
+    pub async fn jobs(&self, key: &str) -> anyhow::Result<Vec<JobInfo>> {
+        self.get(&box_path(key, "jobs")).await
+    }
+
+    /// A job and its output from the offsets; waits up to `wait_secs` for
+    /// something new.
+    pub async fn job(
+        &self,
+        key: &str,
+        job: &str,
+        stdout: u64,
+        stderr: u64,
+        wait_secs: u64,
+    ) -> anyhow::Result<JobOutput> {
+        let path = box_path(key, &format!("jobs/{}", segment(job)));
+        self.get(&format!("{path}?stdout_offset={stdout}&stderr_offset={stderr}&wait={wait_secs}")).await
+    }
+
+    pub async fn kill_job(&self, key: &str, job: &str) -> anyhow::Result<JobInfo> {
+        self.send(Method::POST, &box_path(key, &format!("jobs/{}/kill", segment(job))), None::<&()>).await
+    }
+
+    /// The body of a finished response as `T`, or its error.
+    async fn answer<T: DeserializeOwned>(response: reqwest::Response, url: &str) -> anyhow::Result<T> {
         let status = response.status();
         let bytes = response.bytes().await?;
         if !status.is_success() {
@@ -188,27 +320,12 @@ impl Api {
         }
         serde_json::from_slice(&bytes).with_context(|| format!("unexpected response from {url}"))
     }
+}
 
-    pub async fn get<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<T> {
-        self.send(Method::GET, path, None::<&()>).await
-    }
-
-    pub async fn create(&self, request: &CreateRequest) -> anyhow::Result<BoxInfo> {
-        self.send(Method::POST, "/api/v1/boxes", Some(request)).await
-    }
-
-    pub async fn list(&self) -> anyhow::Result<Vec<BoxInfo>> {
-        self.get("/api/v1/boxes").await
-    }
-
-    pub async fn delete(&self, key: &str) -> anyhow::Result<()> {
-        let path = format!("/api/v1/boxes/{}", proxbox_api::pve::segment(key));
-        self.send::<serde_json::Value>(Method::DELETE, &path, None::<&()>).await.map(drop)
-    }
-
-    pub async fn sweep(&self) -> anyhow::Result<SweepResult> {
-        self.send(Method::POST, "/api/v1/sweep", None::<&()>).await
-    }
+/// `/api/v1/boxes/KEY` or `/api/v1/boxes/KEY/ACTION`.
+fn box_path(key: &str, action: &str) -> String {
+    let base = format!("/api/v1/boxes/{}", segment(key));
+    if action.is_empty() { base } else { format!("{base}/{action}") }
 }
 
 #[derive(Debug, clap::Args)]
@@ -311,15 +428,46 @@ pub struct CreateArgs {
     /// Never delete the box for being idle.
     #[arg(long)]
     keep: bool,
+    /// Label to find the box by, as key=value. Repeat for more.
+    #[arg(long = "label", value_name = "KEY=VALUE", value_parser = parse_label)]
+    labels: Vec<(String, String)>,
+    /// User that exec, push and pull use when they name none. Default: root.
+    #[arg(long)]
+    user: Option<String>,
+    /// Any unique string: a create retried with the same ID returns the box
+    /// the first one made. Default: a random one.
+    #[arg(long, value_name = "ID")]
+    request_id: Option<String>,
     /// Print the box as JSON.
     #[arg(long)]
     json: bool,
 }
 
+/// `key=value`, for `--label`.
+pub fn parse_label(text: &str) -> Result<(String, String), String> {
+    text.split_once('=').map(|(k, v)| (k.to_owned(), v.to_owned())).ok_or_else(|| format!("{text:?} is not key=value"))
+}
+
+/// `--label` pairs as a map. A repeated key is an error, not last-wins: with
+/// `sweep` that would delete boxes the caller did not name.
+fn label_map(labels: Vec<(String, String)>) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut map = BTreeMap::new();
+    for (key, value) in labels {
+        if map.insert(key.clone(), value).is_some() {
+            anyhow::bail!("label {key} is given twice");
+        }
+    }
+    Ok(map)
+}
+
 pub async fn create(context: Option<&str>, args: CreateArgs) -> anyhow::Result<()> {
     let api = Api::new(&resolve_context(context)?)?;
+    let labels = label_map(args.labels)?;
+    if !labels.is_empty() || args.user.is_some() {
+        crate::remote::require_node(&api, BOXES_SINCE, "--label and --user").await?;
+    }
     let request = CreateRequest {
-        request_id: crate::digest::random_hex(16),
+        request_id: args.request_id.unwrap_or_else(|| crate::digest::random_hex(16)),
         name: args.name,
         cpu: args.cpu,
         mem_gb: args.mem,
@@ -328,11 +476,13 @@ pub async fn create(context: Option<&str>, args: CreateArgs) -> anyhow::Result<(
         node: args.node,
         ttl_secs: args.ttl,
         keep: args.keep,
+        labels,
+        user: args.user,
     };
     let what = request.name.as_deref().map_or_else(|| "a box".to_owned(), |name| format!("box {name}"));
     let where_ = request.node.as_deref().map(|node| format!(" on {node}")).unwrap_or_default();
     let activity = ui::activity(format!("Creating {what}{where_}"));
-    let info = api.create(&request).await?;
+    let info = api.create(&request, |step| activity.step(step)).await?;
     if args.json {
         activity.clear();
         ui::data(&serde_json::to_string_pretty(&info)?);
@@ -341,6 +491,12 @@ pub async fn create(context: Option<&str>, args: CreateArgs) -> anyhow::Result<(
     activity.done(&format!("Created {} · {}", info.name, info.id));
     ui::detail("node", &format!("{} · VMID {}", info.node, info.vmid));
     ui::detail("size", &format!("{} CPU · {} GB memory · {} GB disk", request.cpu, request.mem_gb, request.disk_gb));
+    if !info.labels.is_empty() {
+        ui::detail("labels", &labels_text(&info.labels));
+    }
+    if let Some(user) = &info.user {
+        ui::detail("user", user);
+    }
     ui::detail("image", &info.image);
     let lease = info.lease_until.map_or_else(
         || "kept until you delete it".to_owned(),
@@ -355,15 +511,20 @@ pub async fn create(context: Option<&str>, args: CreateArgs) -> anyhow::Result<(
     Ok(())
 }
 
-pub async fn list(context: Option<&str>, json: bool) -> anyhow::Result<()> {
-    let api = Api::new(&resolve_context(context)?)?;
-    let boxes = api.list().await?;
+pub async fn list(context: Option<&str>, json: bool, labels: Vec<(String, String)>) -> anyhow::Result<()> {
+    let saved = resolve_context(context)?;
+    let api = Api::new(&saved)?;
+    let labels = label_map(labels)?;
+    // Older nodes ignore the filter; filtering here too keeps the answer right.
+    let boxes: Vec<BoxInfo> = api.list(&labels).await?.into_iter().filter(|b| b.has_labels(&labels)).collect();
     if json {
         ui::data(&serde_json::to_string_pretty(&boxes)?);
         return Ok(());
     }
     if boxes.is_empty() {
-        ui::hint("No boxes yet.");
+        let token = saved.token.rsplit_once('=').map_or(saved.token.as_str(), |(id, _)| id);
+        let filter = if labels.is_empty() { String::new() } else { format!(" with {}", labels_text(&labels)) };
+        ui::hint(&format!("No boxes{filter} for token {token} at {}.", saved.url));
         ui::next("proxbox create");
         return Ok(());
     }
@@ -396,10 +557,11 @@ pub async fn list(context: Option<&str>, json: bool) -> anyhow::Result<()> {
                 Cell::new(age(now - b.created), Tone::Dim),
                 lease,
                 Cell::new(b.image.strip_prefix("docker.io/library/").unwrap_or(&b.image), Tone::Dim),
+                Cell::new(labels_text(&b.labels), Tone::Dim),
             ]
         })
         .collect();
-    ui::table(&["ID", "NAME", "NODE", "STATUS", "AGE", "IDLE LEFT", "IMAGE"], &rows);
+    ui::table(&["ID", "NAME", "NODE", "STATUS", "AGE", "IDLE LEFT", "IMAGE", "LABELS"], &rows);
     let running = boxes.iter().filter(|b| b.status == "running").count();
     let plural = if boxes.len() == 1 { "box" } else { "boxes" };
     ui::footer(&format!("{} {plural} · {running} running", boxes.len()));
@@ -414,17 +576,32 @@ pub async fn delete(context: Option<&str>, key: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Deletes every box of the current token. Asks first when run at a
-/// terminal, unless `yes`.
-pub async fn sweep(context: Option<&str>, yes: bool, json: bool) -> anyhow::Result<()> {
+/// `k=v, k2=v2`, for display.
+pub fn labels_text(labels: &BTreeMap<String, String>) -> String {
+    labels.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ")
+}
+
+/// Deletes every box of the current token, or with labels only boxes that
+/// have all of them. Asks first when run at a terminal, unless `yes`.
+pub async fn sweep(context: Option<&str>, yes: bool, json: bool, labels: Vec<(String, String)>) -> anyhow::Result<()> {
     let api = Api::new(&resolve_context(context)?)?;
+    let labels = label_map(labels)?;
+    if !labels.is_empty() {
+        // A node before 0.7 would ignore the labels and delete every box.
+        crate::remote::require_node(&api, BOXES_SINCE, "sweep --label").await?;
+    }
     if !yes && std::io::stdin().is_terminal() {
-        let boxes = api.list().await?;
+        let boxes: Vec<BoxInfo> = api.list(&labels).await?.into_iter().filter(|b| b.has_labels(&labels)).collect();
         if boxes.is_empty() {
             ui::hint("No boxes to delete.");
             return Ok(());
         }
-        ui::warning(&format!("This deletes all {} of your boxes:", boxes.len()));
+        let which = if labels.is_empty() {
+            format!("all {} of your boxes", boxes.len())
+        } else {
+            format!("your {} boxes with {}", boxes.len(), labels_text(&labels))
+        };
+        ui::warning(&format!("This deletes {which}:"));
         for b in &boxes {
             ui::detail(&b.id, &format!("{} · {} · {}", b.name, b.node, b.status));
         }
@@ -434,7 +611,7 @@ pub async fn sweep(context: Option<&str>, yes: bool, json: bool) -> anyhow::Resu
         }
     }
     let activity = ui::activity("Deleting your boxes");
-    let result = api.sweep().await?;
+    let result = api.sweep(&labels).await?;
     if json {
         activity.clear();
         ui::data(&serde_json::to_string_pretty(&result)?);
@@ -452,6 +629,195 @@ pub async fn sweep(context: Option<&str>, yes: bool, json: bool) -> anyhow::Resu
     }
     if !result.failed.is_empty() {
         bail!("{} boxes were not deleted", result.failed.len());
+    }
+    Ok(())
+}
+
+/// `proxbox info`: the context, the token, its quota use and the nodes.
+pub async fn info(context: Option<&str>, json: bool) -> anyhow::Result<()> {
+    let saved = resolve_context(context)?;
+    let api = Api::new(&saved)?;
+    crate::remote::require_node(&api, BOXES_SINCE, "info").await?;
+    let info = api.info().await?;
+    if json {
+        ui::data(&serde_json::to_string_pretty(&info)?);
+        return Ok(());
+    }
+    let q = &info.quota;
+    ui::detail("node", &format!("{} · proxbox {} · {}", info.node, info.version, saved.url));
+    ui::detail("token", &format!("{}{}", info.token_id, if info.can_create { "" } else { " (no ProxboxUser role)" }));
+    ui::detail("boxes", &format!("{} of {}", q.boxes, q.max_boxes));
+    ui::detail("memory", &format!("{} of {} GB", q.mem_gb, q.max_mem_gb));
+    ui::detail("in use", &format!("{} CPU · {} GB disk", q.cpu, q.disk_gb));
+    let m = &info.max_box;
+    ui::detail("largest box", &format!("{} CPU · {} GB memory · {} GB disk", m.cpu, m.mem_gb, m.disk_gb));
+    ui::detail("default image", &info.default_image);
+    let rows: Vec<Vec<Cell>> = info
+        .nodes
+        .iter()
+        .map(|n| {
+            vec![
+                Cell::new(&n.name, Tone::Accent),
+                Cell::new(
+                    if n.online { "● online" } else { "● offline" },
+                    if n.online { Tone::Good } else { Tone::Bad },
+                ),
+                Cell::new(format!("{} · {:.0}% used", n.cpus, n.cpu_load * 100.0), Tone::Plain),
+                Cell::new(format!("{:.0} of {:.0} GB free", n.mem_free_gb, n.mem_gb), Tone::Plain),
+            ]
+        })
+        .collect();
+    ui::table(&["NODE", "STATUS", "CPU", "MEMORY"], &rows);
+    Ok(())
+}
+
+#[derive(Debug, clap::Args)]
+pub struct ResizeArgs {
+    /// Box ID or name.
+    id: String,
+    /// CPU cores.
+    #[arg(long)]
+    cpu: Option<u32>,
+    /// Memory in GB.
+    #[arg(long)]
+    mem: Option<u32>,
+    /// Root disk in GB. Disks only grow.
+    #[arg(long)]
+    disk: Option<u32>,
+}
+
+/// `proxbox resize`: CPU and memory of a running box, and a larger disk.
+pub async fn resize(context: Option<&str>, args: ResizeArgs) -> anyhow::Result<()> {
+    let api = Api::new(&resolve_context(context)?)?;
+    crate::remote::require_node(&api, BOXES_SINCE, "resize").await?;
+    let request = ResizeRequest { cpu: args.cpu, mem_gb: args.mem, disk_gb: args.disk };
+    let activity = ui::activity(format!("Resizing {}", args.id));
+    let info = api.resize(&args.id, &request).await?;
+    activity.done(&format!(
+        "Resized {} · {} CPU · {} GB memory · {} GB disk",
+        info.name, info.cpu, info.mem_gb, info.disk_gb
+    ));
+    Ok(())
+}
+
+#[derive(Debug, clap::Args)]
+pub struct CloneArgs {
+    /// Box ID or name to copy.
+    id: String,
+    /// Name of the new box.
+    #[arg(long)]
+    name: Option<String>,
+    /// Copy the box as it was at this snapshot.
+    #[arg(long)]
+    snapshot: Option<String>,
+    /// Idle time before the new box is deleted, for example 30m, 6h or 2d.
+    #[arg(long, value_parser = parse_duration, conflicts_with = "keep")]
+    ttl: Option<u64>,
+    /// Never delete the new box for being idle.
+    #[arg(long)]
+    keep: bool,
+    /// Labels of the new box, as key=value; default: the source's.
+    #[arg(long = "label", value_name = "KEY=VALUE", value_parser = parse_label)]
+    labels: Vec<(String, String)>,
+    /// Print the new box as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+/// `proxbox clone`: a new box with a full copy of another's disk.
+pub async fn clone(context: Option<&str>, args: CloneArgs) -> anyhow::Result<()> {
+    let api = Api::new(&resolve_context(context)?)?;
+    crate::remote::require_node(&api, BOXES_SINCE, "clone").await?;
+    let request = CloneRequest {
+        request_id: crate::digest::random_hex(16),
+        name: args.name,
+        snapshot: args.snapshot,
+        ttl_secs: args.ttl,
+        keep: args.keep,
+        labels: (!args.labels.is_empty()).then(|| label_map(args.labels)).transpose()?,
+    };
+    let activity = ui::activity(format!("Cloning {}", args.id));
+    let info = api.clone_box(&args.id, &request).await?;
+    if args.json {
+        activity.clear();
+        ui::data(&serde_json::to_string_pretty(&info)?);
+        return Ok(());
+    }
+    activity.done(&format!("Cloned {} to {} · {}", args.id, info.name, info.id));
+    ui::detail("node", &format!("{} · VMID {}", info.node, info.vmid));
+    if !ui::stdout_is_terminal() {
+        ui::data(&info.id);
+    }
+    Ok(())
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub enum SnapshotCommand {
+    /// List a box's snapshots.
+    List {
+        /// Box ID or name.
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Take a snapshot of a box's disk and config.
+    Create {
+        /// Box ID or name.
+        id: String,
+        /// 2 to 40 letters, digits, '-' and '_', starting with a letter.
+        name: String,
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    /// Put a box back to a snapshot; the box restarts.
+    Rollback { id: String, name: String },
+    /// Delete a snapshot.
+    Delete { id: String, name: String },
+}
+
+/// `proxbox snapshot ...`. Needs storage that can take snapshots, such as
+/// LVM-thin or ZFS.
+pub async fn snapshot(context: Option<&str>, command: SnapshotCommand) -> anyhow::Result<()> {
+    let api = Api::new(&resolve_context(context)?)?;
+    crate::remote::require_node(&api, BOXES_SINCE, "snapshot").await?;
+    match command {
+        SnapshotCommand::List { id, json } => {
+            let list = api.snapshots(&id).await?;
+            if json {
+                ui::data(&serde_json::to_string_pretty(&list)?);
+            } else if list.is_empty() {
+                ui::hint(&format!("{id} has no snapshots."));
+                ui::next(&format!("proxbox snapshot create {id} before-upgrade"));
+            } else {
+                let now = crate::serve::worker::unix_now();
+                let rows: Vec<Vec<Cell>> = list
+                    .iter()
+                    .map(|s| {
+                        vec![
+                            Cell::new(&s.name, Tone::Accent),
+                            Cell::new(s.taken.map_or_else(String::new, |t| format!("{} ago", age(now - t))), Tone::Dim),
+                            Cell::new(&s.description, Tone::Plain),
+                        ]
+                    })
+                    .collect();
+                ui::table(&["NAME", "TAKEN", "DESCRIPTION"], &rows);
+            }
+        }
+        SnapshotCommand::Create { id, name, description } => {
+            let activity = ui::activity(format!("Taking snapshot {name} of {id}"));
+            api.snapshot(&id, &SnapshotRequest { name: name.clone(), description }).await?;
+            activity.done(&format!("Took snapshot {name} of {id}"));
+        }
+        SnapshotCommand::Rollback { id, name } => {
+            let activity = ui::activity(format!("Rolling {id} back to {name}"));
+            api.rollback(&id, &name).await?;
+            activity.done(&format!("Rolled {id} back to {name}; it is running again"));
+        }
+        SnapshotCommand::Delete { id, name } => {
+            let activity = ui::activity(format!("Deleting snapshot {name} of {id}"));
+            api.delete_snapshot(&id, &name).await?;
+            activity.done(&format!("Deleted snapshot {name} of {id}"));
+        }
     }
     Ok(())
 }
