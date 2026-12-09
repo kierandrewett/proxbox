@@ -2,23 +2,30 @@
 //!
 //! The tools are clients of a proxbox node, like the CLI. `proxbox mcp`
 //! serves them over stdio with a saved context. The node service serves them
-//! at `/mcp`, where each call uses the caller's own token against the node's
-//! own API, so authentication, permissions and forwarding to other nodes are
-//! the same as for the CLI.
+//! at `/mcp`, and `proxbox mcp --listen` serves them over HTTP from any
+//! machine. Over HTTP each call uses the caller's own token against a node's
+//! API, so authentication, permissions and forwarding to other nodes are the
+//! same as for the CLI.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
+use anyhow::Context as _;
+use axum::extract::State;
+use axum::response::{IntoResponse, Response};
 use base64::Engine;
-use proxbox_api::types::{CreateRequest, ExecRequest, PushRequest, STDOUT};
+use proxbox_api::types::{CreateRequest, ErrorBody, ExecRequest, PushRequest, STDOUT, WhoAmI};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::service::RequestContext;
+use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{RoleServer, ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::cli::{Api, Saved, resolve_context};
+use crate::cli::{Api, HttpStatus, Saved, resolve_context, resolve_node};
 use crate::{digest, remote};
 
 /// Output kept per stream of one `exec`. Beyond it the rest is counted, not
@@ -27,14 +34,18 @@ const MAX_OUTPUT: usize = 1 << 20;
 /// Largest file `push_file` and `pull_file` move. Bigger files belong to the
 /// CLI, which streams them.
 const MAX_FILE: u64 = 16 << 20;
+/// Largest MCP request body over HTTP: a 16 MiB `push_file` as base64, with
+/// room.
+const MAX_BODY: usize = 24 << 20;
 
 /// Where the tools send their requests.
 #[derive(Clone)]
 enum Backend {
-    /// A saved CLI context: `proxbox mcp`.
+    /// A saved CLI context: `proxbox mcp` over stdio.
     Context(Arc<Api>),
-    /// The node itself, with the token of each HTTP request: `/mcp`.
-    Local { base: String, fingerprint: String },
+    /// A node, with the token of each HTTP request: `/mcp` on a node, and
+    /// `proxbox mcp --listen`.
+    Node { base: String, fingerprint: Option<String> },
 }
 
 #[derive(Clone)]
@@ -43,8 +54,28 @@ pub struct Tools {
     tool_router: ToolRouter<Self>,
 }
 
+#[derive(Debug, clap::Args)]
+pub struct McpArgs {
+    /// Serve over HTTP at this address, for example 0.0.0.0:8080, instead of
+    /// stdio. Every request sends its own token as `Authorization:
+    /// PVEAPIToken=...`; the node comes from PROXBOX_URL or the context.
+    #[arg(long)]
+    listen: Option<SocketAddr>,
+    /// A host name callers may use besides loopback and the listen address,
+    /// such as a container name. Repeat for more.
+    #[arg(long = "allow-host", requires = "listen")]
+    allow_hosts: Vec<String>,
+}
+
+pub async fn run(context: Option<&str>, args: McpArgs) -> anyhow::Result<()> {
+    match args.listen {
+        None => stdio(context).await,
+        Some(listen) => http(context, listen, args.allow_hosts).await,
+    }
+}
+
 /// Serves the tools over stdio with the selected context.
-pub async fn stdio(context: Option<&str>) -> anyhow::Result<()> {
+async fn stdio(context: Option<&str>) -> anyhow::Result<()> {
     let api = Api::new(&resolve_context(context)?)?;
     let tools = Tools { backend: Backend::Context(Arc::new(api)), tool_router: Tools::tool_router() };
     let running = tools.serve(rmcp::transport::stdio()).await?;
@@ -52,19 +83,92 @@ pub async fn stdio(context: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
-impl Tools {
-    /// Tools for `/mcp` on a node whose API is at `base` with the
-    /// certificate `fingerprint`.
-    pub fn local(base: String, fingerprint: String) -> Self {
-        Self { backend: Backend::Local { base, fingerprint }, tool_router: Self::tool_router() }
+/// Serves the tools at `http://LISTEN/mcp` for the node of the context. The
+/// server keeps no token: each request's own goes to the node, so the node
+/// decides what the caller may do. Plain HTTP, so the token crosses the
+/// network between the caller and this server in the clear: listen on
+/// loopback or a private network only.
+async fn http(context: Option<&str>, listen: SocketAddr, extra_hosts: Vec<String>) -> anyhow::Result<()> {
+    let (base, fingerprint) = resolve_node(context)?;
+    let mut hosts: Vec<String> = ["localhost", "127.0.0.1", "::1"].map(str::to_owned).into();
+    if !listen.ip().is_unspecified() {
+        hosts.push(listen.ip().to_string());
     }
+    hosts.extend(extra_hosts);
+    let node = (base.clone(), fingerprint.clone());
+    let app = axum::Router::new()
+        .route_service("/mcp", http_service(base.clone(), fingerprint, hosts))
+        .route_layer(axum::middleware::from_fn_with_state(node, require_token));
+    let listener = tokio::net::TcpListener::bind(listen).await.with_context(|| format!("cannot listen on {listen}"))?;
+    eprintln!("[mcp] serving the box tools at http://{listen}/mcp for node {base}");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
 
+/// Refuses a request whose token the node does not accept, or that lacks the
+/// `ProxboxUser` role, with the node's own status, as `/mcp` on a node does.
+async fn require_token(
+    State((base, fingerprint)): State<(String, Option<String>)>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let token = request
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("PVEAPIToken="))
+        .map(str::to_owned);
+    let refuse = |status: u16, error: String| {
+        let status = axum::http::StatusCode::from_u16(status).unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
+        (status, axum::Json(ErrorBody { error })).into_response()
+    };
+    let Some(token) = token else {
+        return refuse(401, "send a Proxmox API token: Authorization: PVEAPIToken=USER@REALM!NAME=SECRET".into());
+    };
+    let checked = async {
+        let api = Api::new(&Saved { url: base, token, fingerprint })?;
+        api.get::<WhoAmI>("/api/v1/whoami").await
+    };
+    match checked.await {
+        Ok(who) if who.can_create => next.run(request).await,
+        Ok(who) => refuse(403, format!("token {} lacks the ProxboxUser role on /pool/proxbox", who.token_id)),
+        Err(e) => match e.downcast_ref::<HttpStatus>() {
+            Some(status) => refuse(status.status, status.message.clone()),
+            None => refuse(502, format!("{e:#}")),
+        },
+    }
+}
+
+/// The MCP service over Streamable HTTP, stateless, so a gateway may send
+/// each call anywhere: tools for the node at `base`, a `Host` check against
+/// `allowed_hosts` to stop DNS rebinding, and JSON answers.
+pub fn http_service(
+    base: String,
+    fingerprint: Option<String>,
+    allowed_hosts: Vec<String>,
+) -> StreamableHttpService<Tools, NeverSessionManager> {
+    let config = StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(false)
+        .with_json_response(true)
+        .with_max_request_body_bytes(MAX_BODY)
+        .with_allowed_hosts(allowed_hosts);
+    StreamableHttpService::new(
+        move || {
+            let backend = Backend::Node { base: base.clone(), fingerprint: fingerprint.clone() };
+            Ok(Tools { backend, tool_router: Tools::tool_router() })
+        },
+        Arc::new(NeverSessionManager::default()),
+        config,
+    )
+}
+
+impl Tools {
     /// The client for one call: the saved context, or the node with the
     /// token from the call's HTTP request.
     fn api(&self, context: &RequestContext<RoleServer>) -> Result<Arc<Api>, String> {
         match &self.backend {
             Backend::Context(api) => Ok(api.clone()),
-            Backend::Local { base, fingerprint } => {
+            Backend::Node { base, fingerprint } => {
                 let token = context
                     .extensions
                     .get::<axum::http::request::Parts>()
@@ -72,8 +176,7 @@ impl Tools {
                     .and_then(|value| value.to_str().ok())
                     .and_then(|value| value.strip_prefix("PVEAPIToken="))
                     .ok_or("send a Proxmox API token: Authorization: PVEAPIToken=USER@REALM!NAME=SECRET")?;
-                let saved =
-                    Saved { url: base.clone(), token: token.to_owned(), fingerprint: Some(fingerprint.clone()) };
+                let saved = Saved { url: base.clone(), token: token.to_owned(), fingerprint: fingerprint.clone() };
                 Api::new(&saved).map(Arc::new).map_err(text)
             }
         }

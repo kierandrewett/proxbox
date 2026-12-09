@@ -6,16 +6,12 @@
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
 
+use rmcp::transport::streamable_http_server::StreamableHttpService;
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
-use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 
 use crate::mcp::Tools;
 use crate::settings::Settings;
-
-/// Largest MCP request body: a 16 MiB `push_file` as base64, with room.
-const MAX_BODY: usize = 24 << 20;
 
 pub fn service(
     listen: SocketAddr,
@@ -24,17 +20,7 @@ pub fn service(
     settings: &Settings,
 ) -> StreamableHttpService<Tools, NeverSessionManager> {
     let base = format!("https://{}", SocketAddr::new(loopback(listen.ip()), listen.port()));
-    let fingerprint = fingerprint.to_owned();
-    let config = StreamableHttpServerConfig::default()
-        .with_legacy_session_mode(false)
-        .with_json_response(true)
-        .with_max_request_body_bytes(MAX_BODY)
-        .with_allowed_hosts(allowed_hosts(node, &settings.mcp_allowed_hosts));
-    StreamableHttpService::new(
-        move || Ok(Tools::local(base.clone(), fingerprint.clone())),
-        Arc::new(NeverSessionManager::default()),
-        config,
-    )
+    crate::mcp::http_service(base, Some(fingerprint.to_owned()), allowed_hosts(node, &settings.mcp_allowed_hosts))
 }
 
 /// The address this node's own API answers on: loopback for a wildcard

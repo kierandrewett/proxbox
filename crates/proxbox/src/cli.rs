@@ -73,14 +73,43 @@ impl ClientConfig {
 /// then `--context`, then the current context.
 pub fn resolve_context(name: Option<&str>) -> anyhow::Result<Saved> {
     if let (Ok(url), Ok(token)) = (std::env::var("PROXBOX_URL"), std::env::var("PROXBOX_TOKEN")) {
-        let fingerprint =
-            std::env::var("PROXBOX_FINGERPRINT").ok().map(|f| normalise_fingerprint_arg(&f)).transpose()?;
-        return Ok(Saved { url: normalise_url(&url)?, token, fingerprint });
+        return Ok(Saved { url: normalise_url(&url)?, token, fingerprint: env_fingerprint()? });
     }
     let config = ClientConfig::load()?;
     let name = name.map(str::to_owned).or(config.current.clone()).context("not logged in; run `proxbox login URL`")?;
     config.contexts.get(&name).cloned().with_context(|| format!("no context named {name}; run `proxbox login`"))
 }
+
+/// The node URL and pinned fingerprint, without a token: `PROXBOX_URL` (and
+/// `PROXBOX_FINGERPRINT`) when set, else the selected context. For
+/// `proxbox mcp --listen`, where every caller sends its own token.
+pub fn resolve_node(name: Option<&str>) -> anyhow::Result<(String, Option<String>)> {
+    if let Ok(url) = std::env::var("PROXBOX_URL") {
+        return Ok((normalise_url(&url)?, env_fingerprint()?));
+    }
+    let saved = resolve_context(name)?;
+    Ok((saved.url, saved.fingerprint))
+}
+
+fn env_fingerprint() -> anyhow::Result<Option<String>> {
+    std::env::var("PROXBOX_FINGERPRINT").ok().map(|f| normalise_fingerprint_arg(&f)).transpose()
+}
+
+/// A node's answer with an error status, kept typed so a caller can pass the
+/// status on.
+#[derive(Debug)]
+pub struct HttpStatus {
+    pub status: u16,
+    pub message: String,
+}
+
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (HTTP {})", self.message, self.status)
+    }
+}
+
+impl std::error::Error for HttpStatus {}
 
 /// HTTP client for one proxbox node.
 pub struct Api {
@@ -151,7 +180,7 @@ impl Api {
             let message = serde_json::from_slice::<ErrorBody>(&bytes)
                 .map(|e| e.error)
                 .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).trim().to_owned());
-            bail!("{message} (HTTP {})", status.as_u16());
+            return Err(HttpStatus { status: status.as_u16(), message }.into());
         }
         if bytes.is_empty() {
             return Ok(serde_json::from_value(serde_json::Value::Null)?);

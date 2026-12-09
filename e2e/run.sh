@@ -385,6 +385,22 @@ mcp_guards mcp "$E2E_URL" "$E2E_USER!$TOKEN_NAME=$SECRET"
 mcp_client "mcp stdio" "$WORK/ca.pem" stdio "$CLI"
 mcp_client "mcp http" "$WORK/ca.pem" http "$E2E_URL/mcp" "$E2E_USER!$TOKEN_NAME=$SECRET"
 
+log "MCP over HTTP from another machine: proxbox mcp --listen, with the node from PROXBOX_URL and no saved context"
+BRIDGE=http://127.0.0.1:18080
+mkdir -p "$WORK/no-config"
+XDG_CONFIG_HOME="$WORK/no-config" PROXBOX_URL="$E2E_URL" PROXBOX_FINGERPRINT="$FINGERPRINT" \
+    "$CLI" mcp --listen 127.0.0.1:18080 >>"$LOG" 2>&1 &
+BRIDGE_PID=$!
+for _ in $(seq 1 20); do curl -s -o /dev/null "$BRIDGE/mcp" && break; sleep 0.5; done
+mcp_guards "mcp bridge" "$BRIDGE" "$E2E_USER!$TOKEN_NAME=$SECRET"
+code="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+    -H 'Accept: application/json, text/event-stream' -H "Authorization: PVEAPIToken=$E2E_USER!$TOKEN_NAME=wrong" \
+    -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' "$BRIDGE/mcp")" || true
+[ "$code" = 401 ] && check "mcp bridge: a token the node rejects is refused (HTTP 401)" ok \
+    || check "mcp bridge: a token the node rejects (HTTP $code)" fail
+mcp_client "mcp bridge" "$WORK/ca.pem" http "$BRIDGE/mcp" "$E2E_USER!$TOKEN_NAME=$SECRET"
+kill "$BRIDGE_PID" 2>/dev/null || true
+
 log "remove the test tokens"
 remove_token "$TOKEN_NAME"
 remove_token "$OTHER_TOKEN"
