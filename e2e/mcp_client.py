@@ -29,7 +29,9 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 
-TOOLS = {"create_box", "list_boxes", "exec", "push_file", "pull_file", "delete_box", "sweep_boxes"}
+TOOLS = {"create_box", "list_boxes", "info", "exec", "job_output", "list_jobs", "kill_job", "push_file", "pull_file",
+         "resize_box", "clone_box", "list_snapshots", "snapshot_box", "rollback_box", "delete_snapshot", "delete_box",
+         "sweep_boxes"}
 
 failures = 0
 
@@ -44,21 +46,32 @@ def check(name, ok, detail=""):
 
 
 async def call(session, tool, arguments):
-    """Calls a tool; returns (is_error, parsed JSON or error text)."""
+    """Calls a tool; returns (is_error, structured content or error text).
+    The structured content must match the JSON text block."""
     result = await session.call_tool(tool, arguments)
     text = "".join(block.text for block in result.content if getattr(block, "type", "") == "text")
     if result.is_error:
         return True, text
-    return False, json.loads(text)
+    parsed = json.loads(text)
+    if result.structured_content is not None and result.structured_content != parsed:
+        return True, f"structured content differs from the text: {result.structured_content!r}"
+    return False, parsed
 
 
 async def scenario(session, node):
     await session.initialize()
     tools = {tool.name for tool in (await session.list_tools()).tools}
-    check("the server lists the seven box tools", TOOLS <= tools, f"got {sorted(tools)}")
+    check("the server lists the box tools", TOOLS <= tools, f"got {sorted(tools)}")
+    listed = {tool.name: tool for tool in (await session.list_tools()).tools}
+    check("every tool declares an output schema", all(t.output_schema for t in listed.values()),
+          str([n for n, t in listed.items() if not t.output_schema]))
+
+    error, info = await call(session, "info", {})
+    check("info shows the token, quota and nodes", not error and info.get("nodes") and "quota" in info, str(info))
 
     name = f"mcp-{uuid.uuid4().hex[:8]}"
-    create = {"name": name, "cpu": 1, "mem_gb": 1, "disk_gb": 4, "ttl": "30m", "request_id": uuid.uuid4().hex}
+    create = {"name": name, "cpu": 1, "mem_gb": 1, "disk_gb": 4, "ttl": "30m", "request_id": uuid.uuid4().hex,
+              "labels": {"mcp": name}}
     if node:
         create["node"] = node
     error, made = await call(session, "create_box", create)
@@ -168,8 +181,28 @@ async def scenario(session, node):
     error, message = await call(session, "pull_file", {"box": box, "path": "/proc/kcore"})
     check("pull_file cannot read node-owned files", error, str(message))
 
-    error, boxes = await call(session, "list_boxes", {})
-    check("list_boxes shows the box", not error and any(b["id"] == box for b in boxes), str(boxes))
+    error, ran = await call(session, "exec", {"box": box, "command": "cd /tmp && echo $PWD $X", "env": {"X": "y"}})
+    check("exec runs a shell command line with env", not error and ran["stdout"] == "/tmp y\n" and ran["state"] == "exited", str(ran))
+
+    error, ran = await call(session, "exec", {"box": box, "command": "echo early; sleep 4; echo late", "wait_secs": 1})
+    check("exec that outlives wait_secs goes on as a job", not error and ran["state"] == "running" and ran["job"], str(ran))
+    if not error and ran.get("job"):
+        error, out = await call(session, "job_output", {"box": box, "job": ran["job"], "stdout_offset": ran["stdout_next"], "wait_secs": 10})
+        tail = out.get("stdout", "") if not error else ""
+        if not error and out["job"]["state"] == "running":
+            error, out = await call(session, "job_output", {"box": box, "job": ran["job"], "stdout_offset": out["stdout_next"], "wait_secs": 10})
+            tail += out.get("stdout", "") if not error else ""
+        check("job_output reads the rest of the job's output", not error and "late" in (ran["stdout"] + tail), str(out))
+
+    error, ran = await call(session, "exec", {"box": box, "argv": ["sleep", "303"], "background": True})
+    if not error:
+        error, killed = await call(session, "kill_job", {"box": box, "job": ran["job"]})
+        check("kill_job stops a background job", not error and killed["state"] == "killed", str(killed))
+    else:
+        check("exec background starts a job", False, str(ran))
+
+    error, boxes = await call(session, "list_boxes", {"labels": {"mcp": name}})
+    check("list_boxes with labels shows the box", not error and [b["id"] for b in boxes["boxes"]] == [box], str(boxes))
 
     error, message = await call(session, "sweep_boxes", {"confirm": False})
     check("sweep_boxes without confirm is refused", error, str(message))
@@ -177,7 +210,7 @@ async def scenario(session, node):
     error, deleted = await call(session, "delete_box", {"box": box})
     check("delete_box", not error, str(deleted))
     error, boxes = await call(session, "list_boxes", {})
-    check("the box is gone", not error and all(b["id"] != box for b in boxes), str(boxes))
+    check("the box is gone", not error and all(b["id"] != box for b in boxes["boxes"]), str(boxes))
 
     error, message = await call(session, "exec", {"box": box, "argv": ["true"]})
     check("exec on a deleted box is a tool error", error and "no box" in message, str(message))

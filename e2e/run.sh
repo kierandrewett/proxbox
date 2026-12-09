@@ -145,6 +145,8 @@ if "$CLI" create "${CREATE_ARGS[@]}" > "$WORK/create.json" 2>>"$LOG"; then
     ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$WORK/create.json")"
     VMID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["vmid"])' "$WORK/create.json")"
     check "create ($(( $(date +%s) - START ))s)" ok
+    grep -q "preparing .*image\|preparing docker" "$LOG" && grep -q "creating and starting the box" "$LOG" \
+        && check "create reports its steps" ok || check "create reports its steps" fail
 else
     check create fail
     ID=""
@@ -315,6 +317,94 @@ EOF
         check "push to a node-owned file under /proc/sys is refused" ok
     fi
     echo "rm -f /root/proxbox-e2e-host-file /root/proxbox-e2e-node-name" | node
+
+    log "exec: working directory and environment"
+    GOT="$("$CLI" exec -w /tmp -e GREETING=hello "$ID" sh -c 'echo "$PWD $GREETING"' < /dev/null 2>>"$LOG")" || true
+    [ "$GOT" = "/tmp hello" ] && check "exec --cwd and --env" ok || check "exec --cwd and --env (got $GOT)" fail
+
+    log "background jobs"
+    JOB="$("$CLI" exec -d "$ID" sh -c 'echo started; sleep 3; echo finished >&2; exit 7' < /dev/null 2>>"$LOG")" || JOB=""
+    "$CLI" jobs "$ID" 2>>"$LOG" | tee -a "$LOG" | grep -q "$JOB" && [ -n "$JOB" ] \
+        && check "jobs lists the job" ok || check "jobs lists the job" fail
+    RC=0
+    "$CLI" logs -f "$ID" "$JOB" > "$WORK/job.out" 2> "$WORK/job.err" || RC=$?
+    [ "$RC" = 7 ] && grep -q started "$WORK/job.out" && grep -q finished "$WORK/job.err" \
+        && check "logs -f follows a job to its end and its exit code" ok \
+        || check "logs -f follows a job to its end (rc $RC)" fail
+    LONG="$("$CLI" exec -d "$ID" sleep 302 < /dev/null 2>>"$LOG")" || LONG=""
+    sleep 2
+    "$CLI" kill "$ID" "$LONG" 2>&1 | tee -a "$LOG" | grep -q killed && check "kill stops a job" ok || check "kill stops a job" fail
+    LEFT="$("$CLI" exec "$ID" -- sh -c 'for p in /proc/[0-9]*; do tr "\0" " " < "$p/cmdline"; echo; done 2>/dev/null | grep -c "^sleep 302" || true' \
+        < /dev/null 2>>"$LOG")" || true
+    [ "$LEFT" = 0 ] && check "a killed job leaves no process" ok || check "a killed job left $LEFT processes" fail
+
+    log "resize"
+    "$CLI" resize "$ID" --cpu 2 --mem 2 --disk 6 >>"$LOG" 2>&1 || true
+    GOT="$("$CLI" list --json 2>>"$LOG" | python3 -c 'import json,sys; b=[b for b in json.load(sys.stdin) if b["id"]==sys.argv[1]][0]; print(b["cpu"], b["mem_gb"], b["disk_gb"])' "$ID")" || true
+    [ "$GOT" = "2 2 6" ] && check "resize changes CPU, memory and disk" ok || check "resize changes CPU, memory and disk (got $GOT)" fail
+    # Proxmox sets a running box's CPU set from `cores` in pvestatd, every
+    # 10 seconds, so nproc can lag the resize by that much.
+    for _ in $(seq 1 15); do
+        GOT="$("$CLI" exec "$ID" -- sh -c 'nproc; df -BG --output=size / | tail -1 | tr -dc 0-9' < /dev/null 2>>"$LOG" | tr '\n' ' ')" || true
+        case "$GOT" in "2 6"|"2 5") break ;; esac
+        sleep 2
+    done
+    case "$GOT" in "2 6"|"2 5") check "the box sees 2 CPUs and the larger disk" ok ;; *) check "the box sees 2 CPUs and the larger disk (got $GOT)" fail ;; esac
+    if "$CLI" resize "$ID" --disk 4 >>"$LOG" 2>&1; then check "a disk cannot shrink" fail; else check "a disk cannot shrink" ok; fi
+
+    log "snapshots and clone"
+    "$CLI" exec "$ID" -- sh -c 'echo before > /root/state' < /dev/null 2>>"$LOG" || true
+    "$CLI" snapshot create "$ID" snap1 --description "e2e" >>"$LOG" 2>&1 && check "snapshot create" ok || check "snapshot create" fail
+    "$CLI" snapshot list "$ID" --json 2>>"$LOG" | grep -q '"snap1"' && check "snapshot list shows it" ok || check "snapshot list shows it" fail
+    "$CLI" exec "$ID" -- sh -c 'echo after > /root/state' < /dev/null 2>>"$LOG" || true
+    "$CLI" snapshot rollback "$ID" snap1 >>"$LOG" 2>&1 || true
+    GOT="$("$CLI" exec "$ID" -- cat /root/state < /dev/null 2>>"$LOG")" || true
+    [ "$GOT" = before ] && check "rollback restores the snapshot and the box runs" ok || check "rollback restores the snapshot (got $GOT)" fail
+    CLONE="$("$CLI" clone "$ID" --name "clone-$TOKEN_NAME" --ttl 30m 2>>"$LOG")" || CLONE=""
+    GOT="$([ -n "$CLONE" ] && "$CLI" exec "$CLONE" -- cat /root/state < /dev/null 2>>"$LOG")" || true
+    [ "$GOT" = before ] && check "clone copies a running box's disk" ok || check "clone copies a running box's disk (got $GOT)" fail
+    if ! SNAPS="$("$CLI" snapshot list "$ID" --json 2>>"$LOG")"; then
+        check "the clone's temporary snapshot is gone (snapshot list failed)" fail
+    elif grep -q 'proxbox-clone-' <<<"$SNAPS"; then
+        check "the clone's temporary snapshot is gone" fail
+    else
+        check "the clone's temporary snapshot is gone" ok
+    fi
+    [ -n "$CLONE" ] && "$CLI" delete "$CLONE" >>"$LOG" 2>&1
+    "$CLI" snapshot delete "$ID" snap1 >>"$LOG" 2>&1 && check "snapshot delete" ok || check "snapshot delete" fail
+
+    log "info"
+    "$CLI" info --json > "$WORK/info.json" 2>>"$LOG" || true
+    python3 - "$WORK/info.json" <<'EOF' >>"$LOG" 2>&1 && check "info shows quota use, nodes and limits" ok || check "info shows quota use, nodes and limits" fail
+import json, sys
+info = json.load(open(sys.argv[1]))
+assert info["quota"]["boxes"] >= 1 and info["quota"]["mem_gb"] >= 2, info["quota"]
+assert info["nodes"] and info["nodes"][0]["online"] and info["limits"], info
+EOF
+    # A reader that leaves early (`| head`, `| grep -q`) closes the pipe; the
+    # CLI must end with status 0, not panic. `true` reads nothing and has
+    # exited by the time the network answer is printed.
+    set +o pipefail
+    "$CLI" info --json 2>"$WORK/pipe.err" | true
+    RC="${PIPESTATUS[0]}"
+    set -o pipefail
+    if [ "$RC" = 0 ] && ! grep -q panicked "$WORK/pipe.err"; then
+        check "a closed output pipe ends the CLI quietly" ok
+    else
+        check "a closed output pipe ends the CLI quietly (rc $RC: $(head -c 200 "$WORK/pipe.err"))" fail
+    fi
+
+    log "labels, a default user, and sweep by label"
+    LA="$("$CLI" create --name "la-$TOKEN_NAME" --cpu 1 --mem 1 --disk 4 --ttl 30m --label "e2e=$TOKEN_NAME" --label part=a --user nobody 2>>"$LOG")" || LA=""
+    LB="$("$CLI" create --name "lb-$TOKEN_NAME" --cpu 1 --mem 1 --disk 4 --ttl 30m --label "e2e=$TOKEN_NAME" --label part=b 2>>"$LOG")" || LB=""
+    GOT="$("$CLI" exec "$LA" -- id -un < /dev/null 2>>"$LOG")" || true
+    [ "$GOT" = nobody ] && check "exec runs as the box's default user" ok || check "exec runs as the box's default user (got $GOT)" fail
+    GOT="$("$CLI" list --json --label part=a 2>>"$LOG" | python3 -c 'import json,sys; print(" ".join(b["id"] for b in json.load(sys.stdin)))')" || true
+    [ "$GOT" = "$LA" ] && check "list --label finds one box" ok || check "list --label finds one box (got $GOT)" fail
+    "$CLI" sweep -y --label part=a >>"$LOG" 2>&1 || true
+    GOT="$("$CLI" list --json --label "e2e=$TOKEN_NAME" 2>>"$LOG" | python3 -c 'import json,sys; print(" ".join(b["id"] for b in json.load(sys.stdin)))')" || true
+    [ "$GOT" = "$LB" ] && check "sweep --label deletes only the labelled box" ok || check "sweep --label deletes only the labelled box (left $GOT)" fail
+    [ -n "$LB" ] && "$CLI" delete "$LB" >>"$LOG" 2>&1
 
     log "network: internet yes, node no"
     RC="$(reach "$ID" 1.1.1.1 443)"
