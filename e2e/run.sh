@@ -337,6 +337,14 @@ EOF
     LEFT="$("$CLI" exec "$ID" -- sh -c 'for p in /proc/[0-9]*; do tr "\0" " " < "$p/cmdline"; echo; done 2>/dev/null | grep -c "^sleep 302" || true' \
         < /dev/null 2>>"$LOG")" || true
     [ "$LEFT" = 0 ] && check "a killed job leaves no process" ok || check "a killed job left $LEFT processes" fail
+    # Finished jobs must not fill the 64-job cap: MCP exec runs every command
+    # as a job, so a busy agent starts far more than 64 in an hour.
+    STARTED=0
+    for _ in $(seq 1 70); do
+        "$CLI" exec -d "$ID" true < /dev/null >/dev/null 2>>"$LOG" && STARTED=$((STARTED + 1))
+    done
+    [ "$STARTED" = 70 ] && check "70 short jobs in a row all start (finished jobs make room)" ok \
+        || check "70 short jobs in a row: only $STARTED started" fail
 
     log "resize"
     "$CLI" resize "$ID" --cpu 2 --mem 2 --disk 6 >>"$LOG" 2>&1 || true
