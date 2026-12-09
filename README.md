@@ -30,9 +30,10 @@ experiments, and work an AI agent should not do on your own machine.
   ends.
 - **Self-cleaning:** a box is deleted after it has been idle for its lease
   (6 hours by default).
-- **Isolated:** a box reaches the internet, but not your Proxmox nodes, your
-  other boxes or your private networks, and nothing can connect into it.
-  See [Box network](#box-network).
+- **Isolated:** a box reaches the internet, but not its own node, your other
+  boxes or your private networks, and nothing can connect into it. Other
+  nodes are out of reach too when they use private addresses. See [Box
+  network](#box-network).
 - **Whole cluster:** log in to any node and use boxes on every node.
 - **For agents too:** the same operations are MCP tools, over stdio or HTTP.
 
