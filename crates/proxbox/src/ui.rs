@@ -162,7 +162,21 @@ pub fn ask_secret(question: &str) -> anyhow::Result<String> {
 
 /// Raw output for stdout: JSON, IDs.
 pub fn data(text: &str) {
-    println!("{text}");
+    out(text);
+}
+
+/// Writes one line to stdout. When the reader has gone, as after `| head`
+/// or `| grep -q`, the program ends quietly with status 0, as other Unix
+/// tools do; `println!` would panic there instead.
+fn out(text: &str) {
+    use std::io::Write;
+    if let Err(e) = writeln!(std::io::stdout().lock(), "{text}") {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        eprintln!("error: cannot write to standard output: {e}");
+        std::process::exit(1);
+    }
 }
 
 /// How a table cell looks.
@@ -207,7 +221,7 @@ pub fn table(headers: &[&str], rows: &[Vec<Cell>]) {
                 if code.is_empty() { padded } else { paint(Stream::Out, code, &padded) }
             })
             .collect();
-        println!("{}", line.join("  "));
+        out(&line.join("  "));
     };
     render(headers.iter().map(|h| ((*h).to_owned(), DIM)).collect());
     for row in rows {
