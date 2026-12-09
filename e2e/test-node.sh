@@ -31,6 +31,10 @@ IMAGE_URL="https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic
 MEM="${TEST_NODE_MEM:-6144}"
 CPUS="${TEST_NODE_CPUS:-4}"
 DISK="${TEST_NODE_DISK:-30G}"
+# A second disk holds an LVM thin pool, storage `local-lvm`, as on a
+# standard Proxmox VE install: box disks there can be snapshotted and
+# cloned, which directory storage cannot.
+DATA_DISK="${TEST_NODE_DATA_DISK:-40G}"
 NODE_NAME="pve$N"
 GUEST_IP="10.0.2.15"
 SSH_PORT=$((2221 + N))
@@ -64,8 +68,11 @@ boot() {
     local fwd="hostfwd=tcp:127.0.0.1:$SSH_PORT-:22,hostfwd=tcp:127.0.0.1:$API_PORT-:8006"
     fwd="$fwd,hostfwd=tcp:127.0.0.1:$PROXBOX_PORT-:8009"
     qemu-system-x86_64 -enable-kvm -cpu host -smp "$CPUS" -m "$MEM" \
-        -drive file="$DIR/disk.qcow2",if=virtio \
+        -drive file="$DIR/disk.qcow2",if=none,id=root \
+        -device virtio-blk-pci,drive=root,bootindex=0 \
         -drive file="$DIR/seed.iso",if=virtio,format=raw \
+        -drive file="$DIR/data.qcow2",if=none,id=data \
+        -device virtio-blk-pci,drive=data,serial=proxbox-data \
         -netdev user,id=n0,"$fwd" \
         -device virtio-net-pci,netdev=n0 \
         -netdev socket,id=n1,mcast=230.0.0.1:1234,localaddr=127.0.0.1 \
@@ -96,8 +103,9 @@ up() {
         return 0
     fi
     [ -f "$DIR/base.qcow2" ] || curl -fsSL "$IMAGE_URL" -o "$DIR/base.qcow2"
-    rm -f "$DIR/disk.qcow2"
+    rm -f "$DIR/disk.qcow2" "$DIR/data.qcow2"
     qemu-img create -q -f qcow2 -b "$DIR/base.qcow2" -F qcow2 "$DIR/disk.qcow2" "$DISK"
+    qemu-img create -q -f qcow2 "$DIR/data.qcow2" "$DATA_DISK"
     mkdir -p "$BASE"
     [ -f "$KEY" ] || ssh-keygen -q -t ed25519 -N '' -f "$KEY"
     cat > "$DIR/user-data" <<EOF
@@ -173,6 +181,15 @@ EOF
     # install already has it; Proxmox keeps `source` lines from then on.
     node_ssh "grep -q '^source /etc/network/interfaces.d/' /etc/network/interfaces \
         || printf '\nsource /etc/network/interfaces.d/*\n' >> /etc/network/interfaces"
+    log "making LVM thin storage local-lvm on the data disk"
+    node_ssh bash -s <<'EOF'
+set -euo pipefail
+disk=/dev/disk/by-id/virtio-proxbox-data
+pvcreate -q "$disk"
+vgcreate -q pve-data "$disk"
+lvcreate -q -l 95%FREE --thinpool data pve-data
+pvesm add lvmthin local-lvm --vgname pve-data --thinpool data --content rootdir,images
+EOF
     node_ssh 'pveversion; pvesm status'
     log "ready: ssh with 'TEST_NODE=$N $0 ssh', Proxmox API on https://127.0.0.1:$API_PORT"
 }
@@ -223,7 +240,7 @@ down() {
         kill "$(cat "$DIR/qemu.pid")" 2>/dev/null || true
         rm -f "$DIR/qemu.pid"
     fi
-    rm -f "$DIR/disk.qcow2" "$DIR/seed.iso"
+    rm -f "$DIR/disk.qcow2" "$DIR/data.qcow2" "$DIR/seed.iso"
     log "stopped"
 }
 
