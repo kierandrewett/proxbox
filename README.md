@@ -272,7 +272,7 @@ Replace `BOX` with a box ID or name.
 | Copy a file out of a box | `proxbox pull BOX /path/in/box ./file` |
 | Delete a box | `proxbox delete BOX` |
 | Delete all your boxes | `proxbox sweep` |
-| Serve the tools to an MCP client | `proxbox mcp` |
+| Serve the tools to an MCP client | `proxbox mcp` (stdio) or `proxbox mcp --listen ADDR` (HTTP) |
 
 Add `--json` to `create`, `list` and `sweep` for output a script can read.
 Data goes to standard output; messages go to standard error.
@@ -368,6 +368,34 @@ Two things to check for HTTP:
 - **Host name:** against DNS rebinding, `/mcp` answers only to the node's
   own names and addresses. If a gateway or proxy uses another name, add it
   to `mcp_allowed_hosts` in the [settings](docs/nodes.md#settings).
+
+### MCP server on another machine
+
+To run the MCP server next to your gateway instead of on a node, use
+`proxbox mcp --listen`. It serves the same tools at `http://ADDR/mcp` and
+sends each call to a node with the caller's own token, so it stores no
+secret:
+
+```sh
+PROXBOX_URL=https://pve1.example.com:8009 proxbox mcp --listen 127.0.0.1:8080
+```
+
+In a container, listen on `0.0.0.0:8080` inside it, publish no port, and add
+the container name with `--allow-host`, so only containers on the same
+private network can reach it.
+
+| Setting | Meaning |
+| --- | --- |
+| `PROXBOX_URL` | The node to use. Without it, the saved context. |
+| `PROXBOX_FINGERPRINT` | Optional: pin the node certificate instead of trusting public CAs |
+| `--listen ADDR` | Address and port for plain HTTP, for example `127.0.0.1:8080` |
+| `--allow-host NAME` | A host name callers use, such as a container name; repeat for more. Loopback and the listen address always work. |
+
+Callers send `Authorization: PVEAPIToken=USER@REALM!NAME=SECRET`. The
+server asks the node about the token first, so a missing or rejected token
+gets HTTP 401 and a token without the `ProxboxUser` role gets 403. It speaks plain
+HTTP, so keep it on loopback or a private network, such as a Docker network
+that only the gateway joins.
 
 ## Scripts and CI
 

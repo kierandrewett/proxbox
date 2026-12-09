@@ -293,6 +293,13 @@ stateDiagram-v2
   node name, the addresses on the node's interfaces, the names `/etc/hosts`
   gives those addresses, loopback, and `mcp_allowed_hosts` from the cluster
   settings for gateways and proxies.
+- `proxbox mcp --listen ADDR` serves the same tools over plain HTTP from any
+  machine, for a gateway that should not reach a node's `/mcp` directly. The
+  node comes from `PROXBOX_URL` (and `PROXBOX_FINGERPRINT`) or the saved
+  context; no token is stored. Each request's `PVEAPIToken` is checked with
+  `GET /api/v1/whoami` first (the node's 401 or 403 passes through), then
+  every tool call uses it. Its `Host` check allows loopback, the listen
+  address and `--allow-host` names.
 - Node to node: the same API over mutual TLS.
 - One version field; additive changes only within a major version.
 
