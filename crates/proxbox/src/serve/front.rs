@@ -243,10 +243,17 @@ async fn whoami(State(state): State<AppState>, headers: HeaderMap) -> Result<Jso
     }))
 }
 
-/// The caller's boxes, read with the caller's own token. The resource list
-/// finds them; name and status come from each container, because the list is
-/// a cache that lags behind starts and stops.
-async fn owned_boxes(caller: &Caller) -> Result<Vec<BoxInfo>, ApiError> {
+/// The Proxmox user of a token ID: `kieran@pve` for `kieran@pve!laptop`.
+fn user_of(token_id: &str) -> &str {
+    token_id.split_once('!').map_or(token_id, |(user, _)| user)
+}
+
+/// The boxes of every token of the caller's Proxmox user, read with the
+/// caller's own token. The resource list finds them; name and status come
+/// from each container, because the list is a cache that lags behind starts
+/// and stops.
+async fn user_boxes(caller: &Caller) -> Result<Vec<BoxInfo>, ApiError> {
+    let user = user_of(&caller.token_id);
     let mut boxes = Vec::new();
     for resource in caller.pve.guests().await?.into_iter().filter(Resource::is_box) {
         let (Some(node), Some(vmid)) = (&resource.node, resource.vmid) else { continue };
@@ -262,13 +269,18 @@ async fn owned_boxes(caller: &Caller) -> Result<Vec<BoxInfo>, ApiError> {
             Err(e) => return Err(e.into()),
         };
         if let Some(m) = meta_of(&config)
-            && m.owner == caller.token_id
+            && user_of(&m.owner) == user
         {
             boxes.push(box_info(&m, vmid, node, &config, status));
         }
     }
     boxes.sort_by_key(|b| b.created);
     Ok(boxes)
+}
+
+/// The caller's own boxes: those its token made.
+async fn owned_boxes(caller: &Caller) -> Result<Vec<BoxInfo>, ApiError> {
+    Ok(user_boxes(caller).await?.into_iter().filter(|b| b.owner == caller.token_id).collect())
 }
 
 /// Who the caller is, its quota use, the cluster's nodes and what boxes
@@ -320,8 +332,8 @@ fn labels_in(query: Option<&str>) -> Result<BTreeMap<String, String>, ApiError> 
     Ok(labels)
 }
 
-/// The caller's boxes; `?label=key=value` (repeatable) keeps those with
-/// every label.
+/// The boxes of every token of the caller's user, each with its owner;
+/// `?label=key=value` (repeatable) keeps those with every label.
 async fn list(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -330,7 +342,7 @@ async fn list(
     let caller = authenticate(&state, &headers).await?;
     caller.require_user_role()?;
     let wanted = labels_in(query.as_deref())?;
-    Ok(Json(owned_boxes(&caller).await?.into_iter().filter(|b| b.has_labels(&wanted)).collect()))
+    Ok(Json(user_boxes(&caller).await?.into_iter().filter(|b| b.has_labels(&wanted)).collect()))
 }
 
 /// Creates a box on the node `--node` names, else on the online node with
@@ -514,13 +526,24 @@ async fn sweep(
     Ok(Json(result))
 }
 
-/// The caller's box named `key` (ID or name).
+/// The caller's box named `key` (ID or name). A box of another token of the
+/// same user is listed but refused here, with its owner in the message.
 async fn owned_box(caller: &Caller, key: &str) -> Result<BoxInfo, ApiError> {
-    let mut matches: Vec<BoxInfo> =
-        owned_boxes(caller).await?.into_iter().filter(|b| b.id == key || b.name == key).collect();
-    match matches.len() {
-        1 => Ok(matches.remove(0)),
-        0 => Err(ApiError(StatusCode::NOT_FOUND, format!("no box {key}"))),
+    let (mut mine, theirs): (Vec<BoxInfo>, Vec<BoxInfo>) = user_boxes(caller)
+        .await?
+        .into_iter()
+        .filter(|b| b.id == key || b.name == key)
+        .partition(|b| b.owner == caller.token_id);
+    match (mine.len(), theirs.first()) {
+        (1, _) => Ok(mine.remove(0)),
+        (0, Some(other)) => Err(ApiError(
+            StatusCode::FORBIDDEN,
+            format!(
+                "box {key} belongs to token {}; other tokens of the same user can list it but not use it",
+                other.owner
+            ),
+        )),
+        (0, None) => Err(ApiError(StatusCode::NOT_FOUND, format!("no box {key}"))),
         _ => Err(ApiError(StatusCode::CONFLICT, format!("{key} names more than one box; use the ID"))),
     }
 }

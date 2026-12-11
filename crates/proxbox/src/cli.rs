@@ -521,13 +521,14 @@ pub async fn list(context: Option<&str>, json: bool, labels: Vec<(String, String
         ui::data(&serde_json::to_string_pretty(&boxes)?);
         return Ok(());
     }
+    let token = token_id(&saved);
     if boxes.is_empty() {
-        let token = saved.token.rsplit_once('=').map_or(saved.token.as_str(), |(id, _)| id);
         let filter = if labels.is_empty() { String::new() } else { format!(" with {}", labels_text(&labels)) };
-        ui::hint(&format!("No boxes{filter} for token {token} at {}.", saved.url));
+        ui::hint(&format!("No boxes{filter} for token {token} or its user at {}.", saved.url));
         ui::next("proxbox create");
         return Ok(());
     }
+    let others = boxes.iter().filter(|b| !owned_by(b, token)).count();
     let now = crate::serve::worker::unix_now();
     let rows: Vec<Vec<Cell>> = boxes
         .iter()
@@ -549,7 +550,7 @@ pub async fn list(context: Option<&str>, json: bool, labels: Vec<(String, String
                     Cell::new(left(remaining), tone)
                 }
             };
-            vec![
+            let mut row = vec![
                 Cell::new(&b.id, Tone::Accent),
                 Cell::new(&b.name, Tone::Plain),
                 Cell::new(&b.node, Tone::Plain),
@@ -558,14 +559,36 @@ pub async fn list(context: Option<&str>, json: bool, labels: Vec<(String, String
                 lease,
                 Cell::new(b.image.strip_prefix("docker.io/library/").unwrap_or(&b.image), Tone::Dim),
                 Cell::new(labels_text(&b.labels), Tone::Dim),
-            ]
+            ];
+            if others > 0 {
+                // Same user, so the token name alone tells them apart.
+                let name = b.owner.split_once('!').map_or(b.owner.as_str(), |(_, name)| name);
+                row.push(if owned_by(b, token) { Cell::new(name, Tone::Plain) } else { Cell::new(name, Tone::Dim) });
+            }
+            row
         })
         .collect();
-    ui::table(&["ID", "NAME", "NODE", "STATUS", "AGE", "IDLE LEFT", "IMAGE", "LABELS"], &rows);
+    let mut headers = vec!["ID", "NAME", "NODE", "STATUS", "AGE", "IDLE LEFT", "IMAGE", "LABELS"];
+    if others > 0 {
+        headers.push("OWNER");
+    }
+    ui::table(&headers, &rows);
     let running = boxes.iter().filter(|b| b.status == "running").count();
     let plural = if boxes.len() == 1 { "box" } else { "boxes" };
-    ui::footer(&format!("{} {plural} · {running} running", boxes.len()));
+    let theirs = if others > 0 { format!(" · {others} of other tokens, list only") } else { String::new() };
+    ui::footer(&format!("{} {plural} · {running} running{theirs}", boxes.len()));
     Ok(())
+}
+
+/// The token ID of a saved context: the part of `id=secret` before `=`.
+fn token_id(saved: &Saved) -> &str {
+    saved.token.rsplit_once('=').map_or(saved.token.as_str(), |(id, _)| id)
+}
+
+/// True when `token` made the box. Older nodes send no owner and list only
+/// the caller's boxes.
+fn owned_by(b: &BoxInfo, token: &str) -> bool {
+    b.owner.is_empty() || b.owner == token
 }
 
 pub async fn delete(context: Option<&str>, key: &str) -> anyhow::Result<()> {
@@ -584,14 +607,21 @@ pub fn labels_text(labels: &BTreeMap<String, String>) -> String {
 /// Deletes every box of the current token, or with labels only boxes that
 /// have all of them. Asks first when run at a terminal, unless `yes`.
 pub async fn sweep(context: Option<&str>, yes: bool, json: bool, labels: Vec<(String, String)>) -> anyhow::Result<()> {
-    let api = Api::new(&resolve_context(context)?)?;
+    let saved = resolve_context(context)?;
+    let api = Api::new(&saved)?;
     let labels = label_map(labels)?;
     if !labels.is_empty() {
         // A node before 0.7 would ignore the labels and delete every box.
         crate::remote::require_node(&api, BOXES_SINCE, "sweep --label").await?;
     }
     if !yes && std::io::stdin().is_terminal() {
-        let boxes: Vec<BoxInfo> = api.list(&labels).await?.into_iter().filter(|b| b.has_labels(&labels)).collect();
+        // The list holds other tokens' boxes too; sweep deletes only these.
+        let boxes: Vec<BoxInfo> = api
+            .list(&labels)
+            .await?
+            .into_iter()
+            .filter(|b| b.has_labels(&labels) && owned_by(b, token_id(&saved)))
+            .collect();
         if boxes.is_empty() {
             ui::hint("No boxes to delete.");
             return Ok(());

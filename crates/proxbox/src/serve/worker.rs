@@ -964,6 +964,7 @@ pub fn box_info(m: &BoxMeta, vmid: u32, node: &str, config: &HashMap<String, Val
         disk_gb: disk_gb(config),
         labels: m.labels.clone(),
         user: m.user.clone(),
+        owner: m.owner.clone(),
     }
 }
 

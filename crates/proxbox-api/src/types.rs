@@ -95,6 +95,12 @@ pub struct BoxInfo {
     /// is root.
     #[serde(default)]
     pub user: Option<String>,
+    /// Token that made the box, `user@realm!name`. A list shows the boxes
+    /// of every token of the caller's Proxmox user; only this token can use
+    /// or delete the box. Empty from older nodes, which list only the
+    /// caller's own boxes.
+    #[serde(default)]
+    pub owner: String,
 }
 
 impl BoxInfo {

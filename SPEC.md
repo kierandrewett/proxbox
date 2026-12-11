@@ -356,7 +356,11 @@ stateDiagram-v2
   `--enable-firewall`, which turns it on and sets the incoming policy to
   ACCEPT when none is set, so traffic to the nodes is filtered as before. The
   worker refuses to create a box while it is off.
-- Each token sees only its own boxes, and can find some of them by label.
+- A list shows the boxes of every token of the caller's Proxmox user, each
+  with its owner token, and can keep those with given labels. Only the owner
+  token can use a box: exec, files, jobs, resize, snapshots, clone and delete
+  of another token's box answer 403 with the owner in the message. Sweep and
+  the quotas count only the caller's own boxes.
   Quotas per token: box count (default
   10) and total memory (default 64 GB), in the cluster settings, counted over
   the whole cluster. A create takes the cluster lock `proxbox-create` in

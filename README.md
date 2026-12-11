@@ -248,7 +248,7 @@ Replace `BOX` with a box ID or name.
 | Keep a box for 30 minutes, 2 hours or 3 days of idle time | `proxbox create --ttl 30m` / `2h` / `3d` |
 | Keep a box until you delete it | `proxbox create --keep` |
 | Label a box, give it a default user | `proxbox create --label project=web --user dev` |
-| List your boxes, or those with a label | `proxbox list [--label project=web]` |
+| List your boxes and your other tokens' boxes, or those with a label | `proxbox list [--label project=web]` |
 | See your quota use and the nodes | `proxbox info` |
 | Run a command | `proxbox exec BOX COMMAND [ARGS...]` |
 | Run it in a directory, with variables | `proxbox exec -w /src -e RUST_LOG=debug BOX cargo test` |
@@ -361,6 +361,11 @@ the most free memory. Every command reaches a box through the node you logged
 in to, which forwards it to the box's node; the two nodes check each other's
 Proxmox certificate. Quotas count your boxes on every node.
 
+`list` also shows the boxes of your other tokens on the same Proxmox user,
+for example an agent's token, with an `OWNER` column. Only the token that
+made a box can run commands in it, copy files, change or delete it; other
+tokens get HTTP 403 with the owner's name.
+
 ## AI agents (MCP)
 
 An agent gets the same operations as [MCP](https://modelcontextprotocol.io)
@@ -372,7 +377,7 @@ with structured content and the same JSON as text.
 | --- | --- |
 | `info` | The token, its quota and use, the largest box allowed, the nodes' free memory and CPU load, and what boxes cannot do. |
 | `create_box` | Makes a box and waits until it runs (`labels`, `user` for a default user). Optional `request_id` makes retries safe; after 45 seconds the call stops and asks for a retry with that ID, so a gateway's time limit never loses a box. |
-| `list_boxes` | Lists the token's boxes on every node, optionally by `labels`, as `{boxes}` with CPU, memory, disk and labels. |
+| `list_boxes` | Lists the boxes of every token of the token's Proxmox user on every node, optionally by `labels`, as `{boxes}` with CPU, memory, disk, labels and `owner`. Only the owner token can use a box. |
 | `exec` | Runs `argv`, or `command` as a shell line (`stdin`, `user`, `cwd`, `env`, `timeout_secs`). Waits up to `wait_secs` (45 by default); a command still running then goes on as a job. Keeps 1 MiB of each output stream. |
 | `job_output`, `list_jobs`, `kill_job` | Read a job's output from an offset (waiting up to 30 seconds for more), list a box's jobs, stop one. |
 | `push_file` | Writes a file from text or base64 (`user`, `parents`, `mode`). Up to 16 MiB a call; larger files go in parts (`upload`, `offset`, `last`, `file_sha256`). `extract` unpacks a tar, tar.gz or tar.xz into a directory. |

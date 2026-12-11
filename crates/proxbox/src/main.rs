@@ -37,7 +37,7 @@ enum Command {
     Login(cli::LoginArgs),
     /// Create a box and print its ID.
     Create(cli::CreateArgs),
-    /// List your boxes.
+    /// List your boxes and those of your user's other tokens.
     List {
         /// Print JSON.
         #[arg(long)]

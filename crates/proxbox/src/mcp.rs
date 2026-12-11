@@ -575,8 +575,10 @@ impl Tools {
         }
     }
 
-    #[tool(description = "Lists this API token's boxes on every node, optionally only those with all of \
-        the given labels. Returns {boxes: [...]}.")]
+    #[tool(description = "Lists the boxes of every API token of this token's Proxmox user on every node, \
+        optionally only those with all of the given labels. Each box has owner, the token that made it; \
+        only boxes this token owns take exec, files, jobs, delete and the other box tools. Returns \
+        {boxes: [...]}.")]
     async fn list_boxes(
         &self,
         context: RequestContext<RoleServer>,
