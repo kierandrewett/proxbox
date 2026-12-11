@@ -361,6 +361,35 @@ EOF
     case "$GOT" in "2 6"|"2 5") check "the box sees 2 CPUs and the larger disk" ok ;; *) check "the box sees 2 CPUs and the larger disk (got $GOT)" fail ;; esac
     if "$CLI" resize "$ID" --disk 4 >>"$LOG" 2>&1; then check "a disk cannot shrink" fail; else check "a disk cannot shrink" ok; fi
 
+    log "deleted files free thin storage"
+    # The root disk mounts with discard: a deleted file gives its blocks back
+    # to the thin pool at once, not only when the box is deleted. Before the
+    # snapshots below, which would keep the blocks shared.
+    VMID="$("$CLI" list --json 2>>"$LOG" | python3 -c 'import json,sys; print([b["vmid"] for b in json.load(sys.stdin) if b["id"]==sys.argv[1]][0])' "$ID")" || VMID=""
+    "$CLI" exec "$ID" -- grep -E '^[^ ]+ / .*[ ,]discard[ ,]' /proc/mounts < /dev/null >>"$LOG" 2>&1 \
+        && check "the box's root disk mounts with discard" ok || check "the box's root disk mounts with discard" fail
+    # thin_used: percent of the box's thin volume in use, empty when its
+    # storage is not LVM-thin.
+    thin_used() {
+        sleep 10
+        cat <<EOF | $E2E_ROOT 2>>"$LOG" | tail -1
+v=\$(pct config $VMID | sed -n 's/^rootfs: \([^,]*\).*/\1/p')
+lvs --noheadings -o data_percent "\$(pvesm path "\$v")" 2>/dev/null | tr -d ' '
+EOF
+    }
+    "$CLI" exec "$ID" -- dd if=/dev/urandom of=/root/fill bs=1M count=1024 conv=fsync < /dev/null >>"$LOG" 2>&1 || true
+    FULL="$(thin_used)" || FULL=""
+    "$CLI" exec "$ID" -- sh -c 'rm /root/fill && sync' < /dev/null >>"$LOG" 2>&1 || true
+    FREED="$(thin_used)" || FREED=""
+    log "thin volume of VMID $VMID: ${FULL:-?}% with a 1 GiB file, ${FREED:-?}% after deleting it"
+    if [ -z "$FULL" ]; then
+        log "skip: the box's storage is not LVM-thin"
+    elif python3 -c 'import sys; sys.exit(not float(sys.argv[1]) - float(sys.argv[2]) >= 10)' "$FULL" "$FREED" 2>>"$LOG"; then
+        check "deleting a 1 GiB file frees its blocks in the thin pool" ok
+    else
+        check "deleting a 1 GiB file frees its blocks in the thin pool ($FULL% to $FREED%)" fail
+    fi
+
     log "snapshots and clone"
     "$CLI" exec "$ID" -- sh -c 'echo before > /root/state' < /dev/null 2>>"$LOG" || true
     "$CLI" snapshot create "$ID" snap1 --description "e2e" >>"$LOG" 2>&1 && check "snapshot create" ok || check "snapshot create" fail
@@ -372,6 +401,8 @@ EOF
     CLONE="$("$CLI" clone "$ID" --name "clone-$TOKEN_NAME" --ttl 30m 2>>"$LOG")" || CLONE=""
     GOT="$([ -n "$CLONE" ] && "$CLI" exec "$CLONE" -- cat /root/state < /dev/null 2>>"$LOG")" || true
     [ "$GOT" = before ] && check "clone copies a running box's disk" ok || check "clone copies a running box's disk (got $GOT)" fail
+    GOT="$([ -n "$CLONE" ] && "$CLI" exec "$CLONE" -- grep -cE '^[^ ]+ / .*[ ,]discard[ ,]' /proc/mounts < /dev/null 2>>"$LOG")" || true
+    [ "$GOT" = 1 ] && check "a clone's root disk mounts with discard" ok || check "a clone's root disk mounts with discard (got $GOT)" fail
     if ! SNAPS="$("$CLI" snapshot list "$ID" --json 2>>"$LOG")"; then
         check "the clone's temporary snapshot is gone (snapshot list failed)" fail
     elif grep -q 'proxbox-clone-' <<<"$SNAPS"; then

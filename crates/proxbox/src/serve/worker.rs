@@ -382,7 +382,12 @@ impl Worker {
             ("cores", request.cpu.to_string()),
             ("memory", (request.mem_gb * 1024).to_string()),
             ("swap", "0".into()),
-            ("rootfs", format!("{}:{}", settings.rootfs_storage, request.disk_gb)),
+            // `discard` gives the blocks of deleted files back to thin storage
+            // (LVM-thin, sparse files) at once; without it a busy box holds
+            // every block it ever wrote until its disk is deleted. Proxmox
+            // passes it to the bind mount of ZFS and btrfs subvolumes, which
+            // ignores it.
+            ("rootfs", format!("{}:{},mountoptions=discard", settings.rootfs_storage, request.disk_gb)),
             ("net0", format!("name=eth0,bridge={},ip=dhcp,firewall=1", settings.vnet)),
             ("unprivileged", "1".into()),
             ("features", "nesting=1".into()),

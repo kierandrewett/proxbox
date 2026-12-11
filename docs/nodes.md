@@ -57,7 +57,7 @@ what already exists and fixes what is missing.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--rootfs-storage` | `local-lvm` | Storage for box root disks |
+| `--rootfs-storage` | `local-lvm` | Storage for box root disks; they mount with `discard`, so deleted files free thin storage at once |
 | `--image-storage` | `local` | File storage for pulled OCI images |
 | `--subnet` | `10.248.0.0/24` | The box network, with NAT to the outside |
 | `--dns` | `1.1.1.1` | DNS server that DHCP gives to boxes |

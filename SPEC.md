@@ -180,8 +180,10 @@ continues from its current state.
 2. Ensures the image is cached on that node with Proxmox `oci-registry-pull`.
 3. The worker creates the container with the service token, in the `proxbox`
    pool on the proxbox network, with caps and description, untagged and
-   stopped. Proxmox checks tag changes against the container path only, so
-   the tag is set next, once pool permissions reach the container.
+   stopped. The root disk mounts with `discard`, so deleted files free their
+   blocks on thin storage at once; a full clone keeps the option. Proxmox
+   checks tag changes against the container path only, so the tag is set
+   next, once pool permissions reach the container.
 4. Starts it and waits for Proxmox to report it running. If tagging or
    starting fails, the worker removes the container.
 
