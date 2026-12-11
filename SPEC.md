@@ -1,6 +1,6 @@
 # Spec: proxbox
 
-Status: phases 1 to 5 are released, latest 0.7.0 (install, `init`, `login`,
+Status: phases 1 to 5 are released, latest 0.7.1 (install, `init`, `login`,
 `create`, `list`, `delete`, `exec`, `push`, `pull`, leases, reaper, `sweep`,
 quotas, firewall groups, forwarding between nodes, placement, quotas across a
 cluster, MCP at `/mcp`, `proxbox mcp` and `proxbox mcp --listen`, `exec -t`
@@ -8,7 +8,10 @@ and `shell` without reattach). 0.7.0 adds what a review of agents' first
 MCP use asked for: file transfer in the box's namespaces with users,
 directories, archives and files of any size; background jobs; `cwd` and
 `env` for exec; labels; `info`; resize, clone and snapshots; create steps;
-structured MCP output.
+structured MCP output. 0.7.1 stops finished jobs filling the job limit.
+0.8.0, not released yet: a list shows the boxes of every token of the
+caller's Proxmox user, and box metadata is a checked `key = value` section
+in the Notes.
 
 ## Objective
 
@@ -149,10 +152,19 @@ front.
 The container's own Proxmox config is the only state:
 
 - tag `proxbox`, and membership of the `proxbox` pool;
-- one line in the description, `proxbox: {...}`, holding the owner (token ID),
-  request ID, image, lease expiry, keep flag, and since 0.7 the labels and
-  the default user. A node before 0.7 that rewrites the line (a lease
-  renewal) drops the two new fields, so upgrade every node of a cluster.
+- a section at the end of the description (the Notes in the web UI): a
+  fenced block named `proxbox` with one `key = value` line each for the
+  format version, box ID, owner (token ID), request ID, image, created and
+  lease expiry as UTC times, lease length, keep flag, default user and
+  `label.<key>` labels, then `sha256` over the lines above it. A value that
+  is empty, holds control characters, or starts or ends with a space or
+  starts with `"` is a JSON string. A section that fails its checksum,
+  repeats or does not know a key, or a second section, makes the container
+  "not a box". Notes above the section stay as they are.
+- Nodes before 0.8 wrote one line, `proxbox: {...}`, with the same fields as
+  JSON. Newer nodes read it and replace it with a section at the first lease
+  renewal; a kept box has no renewals and keeps its line. Older nodes cannot
+  read a section, so upgrade every node of a cluster together.
 
 Only the service writes these fields; users have no privilege to edit them.
 Proxmox replicates container configs across the cluster, so every node sees

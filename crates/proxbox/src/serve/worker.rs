@@ -387,7 +387,7 @@ impl Worker {
             ("unprivileged", "1".into()),
             ("features", "nesting=1".into()),
             ("pool", POOL.into()),
-            ("description", box_meta.to_line()),
+            ("description", box_meta.to_section()),
             // Images without an init would exit at once; keep PID 1 alive with
             // the image's own `sleep`. Nothing from proxbox runs in the box.
             ("entrypoint", "sleep infinity".into()),
@@ -818,7 +818,7 @@ impl Worker {
             ("pool", POOL.into()),
             ("full", "1".into()),
             ("storage", self.settings.rootfs_storage.clone()),
-            ("description", box_meta.to_line()),
+            ("description", box_meta.to_section()),
         ];
         let temporary = running.then(|| format!("proxbox-clone-{newid}"));
         if let Some(snapshot) = request.snapshot.as_ref().or(temporary.as_ref()) {
@@ -863,10 +863,10 @@ impl Worker {
             cluster::release(newid);
         }
         cloned?;
-        // A clone copies the description, so set this box's own line; the
-        // tag came with the copy only if Proxmox kept it.
+        // A clone copies the description, so set this box's own section;
+        // the tag came with the copy only if Proxmox kept it.
         let base = format!("/nodes/{}/lxc/{newid}", segment(&self.node));
-        let _: Value = self.pve.put(&format!("{base}/config"), &[("description", box_meta.to_line())]).await?;
+        let _: Value = self.pve.put(&format!("{base}/config"), &[("description", box_meta.to_section())]).await?;
         let tagged = self
             .pve
             .lxc_config(&self.node, newid)
