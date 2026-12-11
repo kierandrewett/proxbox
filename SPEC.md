@@ -1,6 +1,6 @@
 # Spec: proxbox
 
-Status: phases 1 to 5 are released, latest 0.8.0 (install, `init`, `login`,
+Status: phases 1 to 5 are released, latest 0.8.1 (install, `init`, `login`,
 `create`, `list`, `delete`, `exec`, `push`, `pull`, leases, reaper, `sweep`,
 quotas, firewall groups, forwarding between nodes, placement, quotas across a
 cluster, MCP at `/mcp`, `proxbox mcp` and `proxbox mcp --listen`, `exec -t`
@@ -10,7 +10,8 @@ directories, archives and files of any size; background jobs; `cwd` and
 `env` for exec; labels; `info`; resize, clone and snapshots; create steps;
 structured MCP output. 0.7.1 stops finished jobs filling the job limit.
 0.8.0 lists the boxes of every token of the caller's Proxmox user, and box
-metadata is a checked `key = value` section in the Notes.
+metadata is a checked `key = value` section in the Notes. 0.8.1 mounts box
+root disks with `discard`, so deleted files free thin storage.
 
 ## Objective
 
