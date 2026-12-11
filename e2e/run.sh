@@ -112,9 +112,10 @@ reach() {
     "$CLI" exec "$1" -- timeout 4 bash -c "</dev/tcp/$2/$3" < /dev/null >/dev/null 2>>"$LOG" || rc=$?
     echo "$rc"
 }
-# box_count: how many boxes `list` shows for the current context.
+# box_count: how many of its own boxes `list` shows for the current
+# context. `list` also shows the user's other tokens' boxes.
 box_count() {
-    "$CLI" list --json 2>>"$LOG" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))'
+    "$CLI" list --json 2>>"$LOG" | python3 -c 'import json,sys; print(sum(b["owner"] == sys.argv[1] for b in json.load(sys.stdin)))' "$E2E_USER!$TOKEN_NAME"
 }
 # gone ID: true when `list` no longer shows the box.
 gone() {
@@ -521,13 +522,32 @@ S3="$(new_box "s3-$TOKEN_NAME")" || S3=""
 create_refused "box count quota refuses a 4th box" "the limit is 3" --name "s4-$TOKEN_NAME" --mem 1
 quota 10 64
 
-log "sweep deletes the caller's boxes and nothing else"
+log "another token of the same user: list shows its box, nothing else may touch it; sweep deletes only the caller's boxes"
 OTHER_TOKEN="${TOKEN_NAME}b"
 OTHER_SECRET="$(make_token "$OTHER_TOKEN")"
 PROXBOX_TOKEN_SECRET="$OTHER_SECRET" "$CLI" login "$E2E_URL" --token-id "$E2E_USER!$OTHER_TOKEN" \
     --fingerprint "$FINGERPRINT" --name e2e-other >>"$LOG" 2>&1
 OTHER="$(PROXBOX_CONTEXT=e2e-other new_box "other-$TOKEN_NAME")" || OTHER=""
 export PROXBOX_CONTEXT=e2e
+if [ -n "$OTHER" ]; then
+    "$CLI" list --json 2>>"$LOG" | python3 -c 'import json,sys
+b = [x for x in json.load(sys.stdin) if x["id"] == sys.argv[1]]
+sys.exit(not (b and b[0]["owner"] == sys.argv[2]))' "$OTHER" "$E2E_USER!$OTHER_TOKEN" \
+        && check "list shows another token's box of the same user, with its owner" ok \
+        || check "list shows another token's box of the same user, with its owner" fail
+    if msg="$("$CLI" exec "$OTHER" true 2>&1)"; then
+        check "exec in another token's box is refused" fail
+    else
+        echo "$msg" >> "$LOG"
+        echo "$msg" | grep -q "belongs to token $E2E_USER!$OTHER_TOKEN" \
+            && check "exec in another token's box is refused, naming the owner" ok \
+            || check "exec in another token's box is refused, naming the owner (got: $msg)" fail
+    fi
+    "$CLI" delete "$OTHER" >>"$LOG" 2>&1 && check "delete of another token's box is refused" fail \
+        || check "delete of another token's box is refused" ok
+else
+    check "create a box with another token" fail
+fi
 "$CLI" sweep --yes 2>&1 | tee -a "$LOG"
 [ "$(box_count)" = 0 ] && check "sweep deleted all of the caller's boxes" ok || check "sweep left boxes behind" fail
 [ -n "$OTHER" ] && ! PROXBOX_CONTEXT=e2e-other gone "$OTHER" && check "sweep kept another token's box" ok \
