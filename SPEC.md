@@ -1,8 +1,8 @@
 # Spec: proxbox
 
-Status: phases 1 to 5 are released, latest 0.8.1 (install, `init`, `login`,
+Status: phases 1 to 5 are released, latest 0.9.0 (install, `init`, `login`,
 `create`, `list`, `delete`, `exec`, `push`, `pull`, leases, reaper, `sweep`,
-quotas, firewall groups, forwarding between nodes, placement, quotas across a
+firewall groups, forwarding between nodes, placement, a create lock across a
 cluster, MCP at `/mcp`, `proxbox mcp` and `proxbox mcp --listen`, `exec -t`
 and `shell` without reattach). 0.7.0 adds what a review of agents' first
 MCP use asked for: file transfer in the box's namespaces with users,
@@ -11,7 +11,8 @@ directories, archives and files of any size; background jobs; `cwd` and
 structured MCP output. 0.7.1 stops finished jobs filling the job limit.
 0.8.0 lists the boxes of every token of the caller's Proxmox user, and box
 metadata is a checked `key = value` section in the Notes. 0.8.1 mounts box
-root disks with `discard`, so deleted files free thin storage.
+root disks with `discard`, so deleted files free thin storage. 0.9.0 removes
+the per-token quotas and the largest-box settings; `info` reports usage only.
 
 ## Objective
 
@@ -199,13 +200,13 @@ Status and name always come from the container (`status/current` and its
 config). `/cluster/resources` is a cache refreshed every few seconds and is
 used only to find boxes.
 
-**Resize** sets `cores` and `memory` (memory checked against the quota under
-the create lock) and grows the root disk with Proxmox `resize`; disks never
-shrink. A running box sees the new CPU count within about 10 seconds:
+**Resize** sets `cores` and `memory` and grows the root disk with Proxmox
+`resize`; disks never shrink. A running box sees the new CPU count within
+about 10 seconds:
 Proxmox's `pvestatd` sets its CPU set from `cores` on that cycle. **Clone**
 is a full Proxmox clone on the same node, of the box now or of one of its
-snapshots, with a new box ID and metadata; it takes a VMID reservation and
-counts against the quota like a create. Proxmox makes a full clone of a
+snapshots, with a new box ID and metadata; it takes a VMID reservation like a
+create. Proxmox makes a full clone of a
 running container only from a snapshot, so a clone of a running box takes a
 snapshot `proxbox-clone-VMID` and deletes it after; if the clone's outcome
 is unknown (a timeout, a 5xx answer) the snapshot stays, as the clone may
@@ -373,21 +374,31 @@ stateDiagram-v2
 - A list shows the boxes of every token of the caller's Proxmox user, each
   with its owner token, and can keep those with given labels. Only the owner
   token can use a box: exec, files, jobs, resize, snapshots, clone and delete
-  of another token's box answer 403 with the owner in the message. Sweep and
-  the quotas count only the caller's own boxes.
-  Quotas per token: box count (default
-  10) and total memory (default 64 GB), in the cluster settings, counted over
-  the whole cluster. A create takes the cluster lock `proxbox-create` in
-  `/etc/pve/priv/lock`, as Proxmox's own `cfs_lock` does: `mkdir` there is
+  of another token's box answer 403 with the owner in the message. Sweep
+  counts only the caller's own boxes. A create takes the cluster lock
+  `proxbox-create` in `/etc/pve/priv/lock`, as Proxmox's own `cfs_lock` does:
+  `mkdir` there is
   atomic across nodes, and the cluster filesystem drops a lock 120 seconds
   after it first saw it once a waiter asks (checked on a two-node Proxmox VE
-  9.3 cluster). Under the lock, held for seconds, the worker counts the
-  token's boxes and reservations, picks a VMID no reservation holds, and
-  writes a reservation to `/etc/pve/priv/proxbox/reservations/<vmid>.json`.
-  The reservation counts until its box is deleted or it expires after 15
-  minutes; once the box shows in the resource list it counts as that box
-  only. It goes at once only when the create task failed and Proxmox
-  removed the container.
+  9.3 cluster). Under the lock, held for seconds, the worker looks for a box
+  an earlier attempt of the same request made, picks a VMID no reservation
+  holds, and writes a reservation to
+  `/etc/pve/priv/proxbox/reservations/<vmid>.json`. The reservation holds
+  its VMID until its box is deleted or it expires after 15 minutes. It goes
+  at once only when the create task failed and Proxmox removed the
+  container. There is no per-token quota and no largest box: before 0.9 the
+  settings `max_boxes_per_token`, `max_mem_gb_per_token`, `max_cpu`,
+  `max_mem_gb` and `max_disk_gb` limited them, and 0.9 ignores those keys in
+  an existing settings file.
+- Disks never promise more than the box storage holds. Under the create
+  lock, a create, a clone and a disk resize add up the full size of every
+  guest volume on `rootfs_storage` (read with `pvesh` as root, since the
+  service token sees only the pool's guests) and the disks of reservations
+  whose volume does not exist yet. When the new disk would take that past
+  the storage's total, the request fails with 507 `no_space`. On thin
+  storage this keeps a full pool from failing every guest's writes at once
+  (csociety, 2026-12-14: 560 GB of disks on a 273 GiB pool). Boxes should
+  start with a small disk and grow it with `resize`.
 
 ### Protocols
 
@@ -411,8 +422,8 @@ stateDiagram-v2
   setting `mcp_disabled_tools` leave tools out.
 - Errors: every error body has `error`, the message, and since 0.7 `code`:
   `invalid` (400), `unauthorized` (401), `forbidden` (403), `not_found`
-  (404), `conflict` (409), `quota` (429, a quota reached) or `failed`. Before
-  0.7 a quota answer was 403.
+  (404), `conflict` (409), `quota` (429, too many running jobs) or `failed`.
+  Before 0.7 that answer was 403.
 - `/mcp` keeps rmcp's `Host` check against DNS rebinding. It answers to the
   node name, the addresses on the node's interfaces, the names `/etc/hosts`
   gives those addresses, loopback, and `mcp_allowed_hosts` from the cluster
@@ -508,8 +519,8 @@ file over about 800 lines.
   create, exec, push, pull, list, delete, sweep and the reaper, and saves the
   command, environment and result under `e2e-results/`. `just e2e-cluster`
   does the same on two nodes with every request sent to node A: forwarding,
-  placement, quotas across nodes, the forwarding check and a node
-  certificate change. `e2e/test-node.sh` builds either setup from nested
+  placement, the forwarding check and a node certificate change.
+  `e2e/test-node.sh` builds either setup from nested
   Proxmox VE nodes.
 - MCP end to end: both runs drive the tools with the official Python MCP SDK
   (`e2e/mcp_client.py`, `mcp` 2.3.0 in a throwaway venv), over stdio and

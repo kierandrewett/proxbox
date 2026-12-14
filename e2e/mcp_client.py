@@ -67,7 +67,7 @@ async def scenario(session, node):
           str([n for n, t in listed.items() if not t.output_schema]))
 
     error, info = await call(session, "info", {})
-    check("info shows the token, quota and nodes", not error and info.get("nodes") and "quota" in info, str(info))
+    check("info shows the token, usage and nodes", not error and info.get("nodes") and "usage" in info, str(info))
 
     name = f"mcp-{uuid.uuid4().hex[:8]}"
     create = {"name": name, "cpu": 1, "mem_gb": 1, "disk_gb": 4, "ttl": "30m", "request_id": uuid.uuid4().hex,

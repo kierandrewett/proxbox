@@ -21,14 +21,6 @@ pub struct Settings {
     pub default_image: String,
     /// Idle lease when `create` names none.
     pub default_ttl_secs: u64,
-    /// Largest box one request may ask for.
-    pub max_cpu: u32,
-    pub max_mem_gb: u32,
-    pub max_disk_gb: u32,
-    /// Most boxes one API token may have at once.
-    pub max_boxes_per_token: u32,
-    /// Most memory, in GB, all of one API token's boxes may have together.
-    pub max_mem_gb_per_token: u32,
     /// Host names `/mcp` accepts besides each node's own names and
     /// addresses, for example a gateway or reverse proxy in front of it.
     /// Left out of the file when empty, so nodes of earlier versions, which
@@ -52,22 +44,30 @@ impl Default for Settings {
             vnet: "proxbr0".into(),
             default_image: "docker.io/library/debian:trixie".into(),
             default_ttl_secs: 6 * 3600,
-            max_cpu: 16,
-            max_mem_gb: 64,
-            max_disk_gb: 200,
-            max_boxes_per_token: 10,
-            max_mem_gb_per_token: 64,
             mcp_allowed_hosts: Vec::new(),
             mcp_disabled_tools: Vec::new(),
         }
     }
 }
 
+/// Keys that nodes before 0.9 wrote and this version no longer has: the
+/// largest box one request may ask for, and the per-token box count and
+/// memory quota. They are dropped on read, because `deny_unknown_fields`
+/// would refuse the file otherwise; `proxbox init` writes it without them.
+const RETIRED: [&str; 5] = ["max_cpu", "max_mem_gb", "max_disk_gb", "max_boxes_per_token", "max_mem_gb_per_token"];
+
 impl Settings {
     /// Reads the cluster settings, or the defaults when the file is missing.
     pub fn load() -> anyhow::Result<Self> {
+        let invalid = || format!("{} is not valid", paths::CLUSTER_CONFIG);
         match std::fs::read_to_string(paths::CLUSTER_CONFIG) {
-            Ok(text) => toml::from_str(&text).with_context(|| format!("{} is not valid", paths::CLUSTER_CONFIG)),
+            Ok(text) => {
+                let mut table: toml::Table = toml::from_str(&text).with_context(invalid)?;
+                for key in RETIRED {
+                    table.remove(key);
+                }
+                toml::Value::Table(table).try_into().with_context(invalid)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("cannot read {}", paths::CLUSTER_CONFIG)),
         }

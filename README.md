@@ -249,7 +249,7 @@ Replace `BOX` with a box ID or name.
 | Keep a box until you delete it | `proxbox create --keep` |
 | Label a box, give it a default user | `proxbox create --label project=web --user dev` |
 | List your boxes and your other tokens' boxes, or those with a label | `proxbox list [--label project=web]` |
-| See your quota use and the nodes | `proxbox info` |
+| See what your boxes use and the nodes | `proxbox info` |
 | Run a command | `proxbox exec BOX COMMAND [ARGS...]` |
 | Run it in a directory, with variables | `proxbox exec -w /src -e RUST_LOG=debug BOX cargo test` |
 | Open a shell in a box | `proxbox shell BOX` |
@@ -302,9 +302,14 @@ in the box.
 Snapshots and clones of running boxes need storage that can take snapshots,
 such as LVM-thin (`local-lvm`) or ZFS; on directory storage they fail.
 A rollback restarts the box, so its running commands and jobs end. A clone
-is a full copy on the same node and counts against your quota like any new
-box. `resize` changes CPU and memory at once; disks only grow. The node needs
-the clone and snapshot privileges that `proxbox init` from 0.7 grants.
+is a full copy on the same node. `resize` changes CPU and memory at once;
+disks only grow. The node needs the clone and snapshot privileges that
+`proxbox init` from 0.7 grants.
+
+The disks on a node's box storage never add up to more than it holds, so a
+full storage cannot stop running boxes from writing. A create, clone or
+disk resize that would pass that fails with HTTP 507 `no_space`. Start with
+a small disk and grow it with `proxbox resize BOX --disk GB` when needed.
 
 ### Commands and files
 
@@ -359,7 +364,7 @@ reach the node.
 Log in to any one node. Without `--node`, `create` picks the online node with
 the most free memory. Every command reaches a box through the node you logged
 in to, which forwards it to the box's node; the two nodes check each other's
-Proxmox certificate. Quotas count your boxes on every node.
+Proxmox certificate.
 
 `list` also shows the boxes of your other tokens on the same Proxmox user,
 for example an agent's token, with an `OWNER` column. Only the token that
@@ -375,7 +380,7 @@ with structured content and the same JSON as text.
 
 | Tool | Does |
 | --- | --- |
-| `info` | The token, its quota and use, the largest box allowed, the nodes' free memory and CPU load, and what boxes cannot do. |
+| `info` | The token, what its boxes use, the nodes' free memory and CPU load, and what boxes cannot do. |
 | `create_box` | Makes a box and waits until it runs (`labels`, `user` for a default user). Optional `request_id` makes retries safe; after 45 seconds the call stops and asks for a retry with that ID, so a gateway's time limit never loses a box. |
 | `list_boxes` | Lists the boxes of every token of the token's Proxmox user on every node, optionally by `labels`, as `{boxes}` with CPU, memory, disk, labels and `owner`. Only the owner token can use a box. |
 | `exec` | Runs `argv`, or `command` as a shell line (`stdin`, `user`, `cwd`, `env`, `timeout_secs`). Waits up to `wait_secs` (45 by default); a command still running then goes on as a job. Keeps 1 MiB of each output stream. |
@@ -488,7 +493,7 @@ proxbox exec "$ID" sh /root/ci.sh
   without them `clone` and `snapshot` fail with a Proxmox permission error.
 - Upgrade every node before you use labels or `create --user`. A 0.6 node
   that renews a box's lease writes its description again without them.
-- A quota answer is now `429` with `"code": "quota"`, not `403`.
+- An answer for too many running jobs is now `429` with `"code": "quota"`, not `403`.
 - MCP results changed shape: `list_boxes` returns `{"boxes": [...]}`;
   `pull_file` returns `{"encoding", "content", ...}`; `exec` returns
   `exit_code`, `stdout`, `stderr` and, for a command still running, a `job`.
@@ -500,7 +505,7 @@ proxbox exec "$ID" sh /root/ci.sh
 | `the node certificate is ..., not the expected ...` | The node has a new certificate (renewal or `pvecm updatecerts`). Check it in the web UI, then run `proxbox login` again. |
 | `token ... lacks VM.Audit, VM.Console, Pool.Audit on /pool/proxbox` | Grant the role: `pveum acl modify /pool/proxbox --roles ProxboxUser --tokens 'USER@REALM!NAME'`. |
 | `Proxmox rejected the API token` | Check the full token ID and the secret; tokens made with `--privsep 1` need their own ACL entry. |
-| `... has 10 boxes; the limit is 10` (HTTP 429) | Delete a box or ask the admin to raise `max_boxes_per_token`. |
+| `... so a N GB disk does not fit` (HTTP 507) | The box storage is fully promised. Delete a box, ask for a smaller disk and grow it later, or add storage. |
 | `clone` or `snapshot`: `Permission check failed (... VM.Clone)` or `VM.Snapshot` | The service role is from before 0.7: run `proxbox init` on any node. |
 | `snapshot feature is not available` | The box's storage cannot snapshot (a directory or plain LVM). Use LVM-thin or ZFS for `--rootfs-storage`. |
 | `the datacenter firewall is off` | The admin turns it on, or runs `proxbox init --enable-firewall`. |

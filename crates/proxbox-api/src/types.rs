@@ -120,8 +120,8 @@ pub struct WhoAmI {
     pub can_create: bool,
 }
 
-/// Body of `GET /api/v1/info`: who the caller is, what it may still use,
-/// and what the cluster offers.
+/// Body of `GET /api/v1/info`: who the caller is, what its boxes use, and
+/// what the cluster offers.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct Info {
     /// The caller's API token, as `user@realm!name`.
@@ -132,9 +132,7 @@ pub struct Info {
     pub version: String,
     /// True when the token holds the privileges that `create` needs.
     pub can_create: bool,
-    pub quota: Quota,
-    /// Largest box one create may ask for.
-    pub max_box: Resources,
+    pub usage: Usage,
     /// Image `create` uses when it names none.
     pub default_image: String,
     /// Idle lease `create` uses when it names none, in seconds.
@@ -144,20 +142,10 @@ pub struct Info {
     pub limits: Vec<String>,
 }
 
-/// The caller's use of its quota, over every node.
+/// What the caller's boxes use together, over every node.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
-pub struct Quota {
+pub struct Usage {
     pub boxes: u32,
-    pub max_boxes: u32,
-    pub mem_gb: u32,
-    pub max_mem_gb: u32,
-    /// CPU cores and disk of the caller's boxes. Not limited per token.
-    pub cpu: u32,
-    pub disk_gb: u32,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
-pub struct Resources {
     pub cpu: u32,
     pub mem_gb: u32,
     pub disk_gb: u32,
@@ -210,13 +198,14 @@ pub struct ErrorBody {
 }
 
 /// The HTTP status of each error `code`. Any other status has code "failed".
-pub const ERROR_CODES: [(u16, &str); 6] = [
+pub const ERROR_CODES: [(u16, &str); 7] = [
     (400, "invalid"),
     (401, "unauthorized"),
     (403, "forbidden"),
     (404, "not_found"),
     (409, "conflict"),
     (429, "quota"),
+    (507, "no_space"),
 ];
 
 /// The error `code` for an HTTP status.
@@ -509,7 +498,7 @@ pub struct ResizeRequest {
 
 /// Body of `POST /api/v1/boxes/{key}/clone`: a new box with a copy of the
 /// box's disk, on the same node. Leaving a field out copies it from the
-/// source; the quota counts the new box like any other.
+/// source.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CloneRequest {
     /// Makes retries safe, as for create.

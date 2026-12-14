@@ -68,8 +68,8 @@ pub fn members(local: &str) -> anyhow::Result<Vec<Member>> {
         .collect())
 }
 
-/// The cluster-wide lock every create takes while it checks quotas and
-/// reserves a VMID. Proxmox's own `cfs_lock` works the same way: `mkdir` in
+/// The cluster-wide lock every create takes while it reserves a VMID.
+/// Proxmox's own `cfs_lock` works the same way: `mkdir` in
 /// the lock directory is atomic across the cluster, and touching an
 /// existing lock with time 0 asks the cluster filesystem to drop it once it
 /// has known the lock for 120 seconds (checked on Proxmox VE 9.3: dropped
@@ -119,13 +119,19 @@ impl Drop for CreateLock {
 }
 
 /// A box being created: written under the create lock before the container
-/// exists, removed once the create ends. Quota checks on every node count it.
+/// exists, removed once the create ends. Creates on every node skip its VMID
+/// and count its disk on `storage` until the volume exists.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Reservation {
     pub vmid: u32,
     pub owner: String,
     pub request_id: String,
-    pub mem_gb: u32,
+    /// Storage and size of the box's root disk. Reservations from nodes
+    /// before 0.9 have neither and count as no disk.
+    #[serde(default)]
+    pub storage: String,
+    #[serde(default)]
+    pub disk_gb: u32,
     pub node: String,
     /// Unix time after which the reservation no longer counts, in case the
     /// node making the box stopped before removing it.

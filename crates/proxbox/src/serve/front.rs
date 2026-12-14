@@ -19,8 +19,7 @@ use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 use proxbox_api::pve::{Pve, Resource, segment};
 use proxbox_api::types::{
     API_VERSION, BoxInfo, CloneRequest, CreateEvent, CreateRequest, ErrorBody, Info, JobOutput, JobRequest, NDJSON,
-    POOL, Quota, ResizeRequest, Resources, SnapshotInfo, SnapshotRequest, SweepFailure, SweepRequest, SweepResult,
-    WhoAmI,
+    POOL, ResizeRequest, SnapshotInfo, SnapshotRequest, SweepFailure, SweepRequest, SweepResult, Usage, WhoAmI,
 };
 use serde_json::{Value, json};
 
@@ -167,8 +166,7 @@ impl From<ipc::WorkerError> for ApiError {
         let status = match e.kind {
             ErrorKind::Invalid => StatusCode::BAD_REQUEST,
             ErrorKind::NotFound => StatusCode::NOT_FOUND,
-            // 429, not 403: the token may do this, but not more of it now.
-            ErrorKind::Quota => StatusCode::TOO_MANY_REQUESTS,
+            ErrorKind::NoSpace => StatusCode::INSUFFICIENT_STORAGE,
             ErrorKind::Conflict => StatusCode::CONFLICT,
             ErrorKind::Failed => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -283,8 +281,8 @@ async fn owned_boxes(caller: &Caller) -> Result<Vec<BoxInfo>, ApiError> {
     Ok(user_boxes(caller).await?.into_iter().filter(|b| b.owner == caller.token_id).collect())
 }
 
-/// Who the caller is, its quota use, the cluster's nodes and what boxes
-/// cannot do.
+/// Who the caller is, what its boxes use, the cluster's nodes and what
+/// boxes cannot do.
 async fn info(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Info>, ApiError> {
     let caller = authenticate(&state, &headers).await?;
     let can_create = caller.require_user_role().is_ok();
@@ -299,15 +297,12 @@ async fn info(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<
         node: state.node.clone(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
         can_create,
-        quota: Quota {
+        usage: Usage {
             boxes: u32::try_from(boxes.len()).unwrap_or(u32::MAX),
-            max_boxes: s.max_boxes_per_token,
-            mem_gb: boxes.iter().map(|b| b.mem_gb).sum(),
-            max_mem_gb: s.max_mem_gb_per_token,
-            cpu: boxes.iter().map(|b| b.cpu).sum(),
-            disk_gb: boxes.iter().map(|b| b.disk_gb).sum(),
+            cpu: boxes.iter().fold(0, |sum, b| sum.saturating_add(b.cpu)),
+            mem_gb: boxes.iter().fold(0, |sum, b| sum.saturating_add(b.mem_gb)),
+            disk_gb: boxes.iter().fold(0, |sum, b| sum.saturating_add(b.disk_gb)),
         },
-        max_box: Resources { cpu: s.max_cpu, mem_gb: s.max_mem_gb, disk_gb: s.max_disk_gb },
         default_image: s.default_image.clone(),
         default_ttl_secs: s.default_ttl_secs,
         nodes,
@@ -701,12 +696,12 @@ async fn resize(
     Json(request): Json<ResizeRequest>,
 ) -> Result<Response, ApiError> {
     let body = body_of(&request)?;
-    let (caller, target) =
-        match here_or_forward(&state, &headers, &peer, &key, Method::POST, "resize", None, Some(&body)).await? {
-            Here::Forwarded(response) => return Ok(response),
-            Here::Local { caller, target } => (caller, target),
-        };
-    match state.worker.call(WorkerOp::Resize { owner: caller.token_id, vmid: target.vmid, request }).await? {
+    let target = match here_or_forward(&state, &headers, &peer, &key, Method::POST, "resize", None, Some(&body)).await?
+    {
+        Here::Forwarded(response) => return Ok(response),
+        Here::Local { target, .. } => target,
+    };
+    match state.worker.call(WorkerOp::Resize { vmid: target.vmid, request }).await? {
         WorkerReply::Created(info) => Ok(Json(info).into_response()),
         other => Err(unexpected(&other)),
     }

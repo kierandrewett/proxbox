@@ -63,7 +63,7 @@ enum Command {
         #[arg(long = "label", value_name = "KEY=VALUE", value_parser = cli::parse_label)]
         labels: Vec<(String, String)>,
     },
-    /// Show the context, your token, its quota use and the nodes.
+    /// Show the context, your token, what your boxes use and the nodes.
     Info {
         /// Print JSON.
         #[arg(long)]

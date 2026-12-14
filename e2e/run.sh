@@ -16,8 +16,8 @@
 # running this script needs python3 with venv (Debian: python3-venv) and
 # internet access: the MCP checks install the Python MCP SDK into a
 # throwaway venv.
-# The run edits the quota settings in /etc/pve/priv/proxbox/config.toml and
-# sets them back to the defaults afterwards.
+# The run adds settings keys from before 0.9 to
+# /etc/pve/priv/proxbox/config.toml and removes them afterwards.
 #
 # With e2e/test-node.sh on the same host:
 #   E2E_ROOT="e2e/test-node.sh ssh bash -s" E2E_URL=https://127.0.0.1:8009 \
@@ -415,10 +415,10 @@ EOF
 
     log "info"
     "$CLI" info --json > "$WORK/info.json" 2>>"$LOG" || true
-    python3 - "$WORK/info.json" <<'EOF' >>"$LOG" 2>&1 && check "info shows quota use, nodes and limits" ok || check "info shows quota use, nodes and limits" fail
+    python3 - "$WORK/info.json" <<'EOF' >>"$LOG" 2>&1 && check "info shows usage, nodes and limits" ok || check "info shows usage, nodes and limits" fail
 import json, sys
 info = json.load(open(sys.argv[1]))
-assert info["quota"]["boxes"] >= 1 and info["quota"]["mem_gb"] >= 2, info["quota"]
+assert info["usage"]["boxes"] >= 1 and info["usage"]["mem_gb"] >= 2, info["usage"]
 assert info["nodes"] and info["nodes"][0]["online"] and info["limits"], info
 EOF
     # A reader that leaves early (`| head`, `| grep -q`) closes the pipe; the
@@ -521,37 +521,32 @@ else
     check "create the reaper boxes" fail
 fi
 
-log "quotas: 3 boxes and 3 GB per token"
-quota() { # BOXES MEM_GB
-    printf '%s\n' "sed -i -e 's/^max_boxes_per_token = .*/max_boxes_per_token = $1/' \
-        -e 's/^max_mem_gb_per_token = .*/max_mem_gb_per_token = $2/' /etc/pve/priv/proxbox/config.toml" \
-        "systemctl restart proxbox" | node
+log "settings from before 0.9: the retired limit keys are ignored, and nothing limits box count or size"
+retired() { # add | remove, then restart the service and wait for it
+    local edit="printf 'max_boxes_per_token = 1\nmax_mem_gb_per_token = 1\nmax_cpu = 1\nmax_mem_gb = 1\n' >> /etc/pve/priv/proxbox/config.toml"
+    [ "$1" = remove ] && edit="sed -i '/^max_\(boxes_per_token\|mem_gb_per_token\|cpu\|mem_gb\) = /d' /etc/pve/priv/proxbox/config.toml"
+    printf '%s\n' "$edit" "systemctl restart proxbox" | node
     for _ in $(seq 1 30); do
         curl -sk --max-time 3 "$E2E_URL/api/v1/version" >/dev/null && return 0
         sleep 2
     done
+    return 1
 }
-quota 3 3
-# create_refused WHAT EXPECTED ARGS...: a create that must fail with
-# EXPECTED in its message.
-create_refused() {
-    local what="$1" expected="$2" msg
-    shift 2
-    if msg="$("$CLI" create --cpu 1 --disk 4 "$@" 2>&1)"; then
-        check "$what" fail
-        return
-    fi
+retired add && check "the service starts with retired keys in its settings" ok \
+    || check "the service starts with retired keys in its settings" fail
+big_box() { "$CLI" create --name "$1" --cpu 2 --mem 2 --disk 4 ${E2E_IMAGE:+--image "$E2E_IMAGE"} 2>>"$LOG"; }
+S1="$(big_box "s1-$TOKEN_NAME")" || S1=""
+S2="$(big_box "s2-$TOKEN_NAME")" || S2=""
+[ -n "$S1" ] && [ -n "$S2" ] && check "two 2 CPU, 2 GB boxes past the old limits of 1" ok \
+    || check "two 2 CPU, 2 GB boxes past the old limits of 1" fail
+if msg="$("$CLI" create --name "huge-$TOKEN_NAME" --cpu 1 --mem 1 --disk 100000 2>&1)"; then
+    check "a 100000 GB disk is refused for lack of storage" fail
+else
     echo "$msg" >> "$LOG"
-    echo "$msg" | grep -q "$expected" && check "$what" ok || check "$what (got: $msg)" fail
-}
-S1="$(new_box "s1-$TOKEN_NAME")" || S1=""
-S2="$(new_box "s2-$TOKEN_NAME")" || S2=""
-create_refused "memory quota refuses 2 GB more than the 3 GB limit" "limit of 3 GB" --name "s3-$TOKEN_NAME" --mem 2
-S3="$(new_box "s3-$TOKEN_NAME")" || S3=""
-[ -n "$S1" ] && [ -n "$S2" ] && [ -n "$S3" ] && check "three 1 GB boxes fit in the quota" ok \
-    || check "three 1 GB boxes fit in the quota" fail
-create_refused "box count quota refuses a 4th box" "the limit is 3" --name "s4-$TOKEN_NAME" --mem 1
-quota 10 64
+    echo "$msg" | grep -q "does not fit" && check "a 100000 GB disk is refused for lack of storage" ok \
+        || check "a 100000 GB disk is refused for lack of storage (got: $msg)" fail
+fi
+retired remove || check "the service restarts without the retired keys" fail
 
 log "another token of the same user: list shows its box, nothing else may touch it; sweep deletes only the caller's boxes"
 OTHER_TOKEN="${TOKEN_NAME}b"

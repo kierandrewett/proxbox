@@ -457,7 +457,7 @@ pub struct ResizeParams {
     target: String,
     /// CPU cores.
     cpu: Option<u32>,
-    /// Memory in GB; counts against the memory quota.
+    /// Memory in GB.
     mem_gb: Option<u32>,
     /// Root disk in GB. Disks only grow.
     disk_gb: Option<u32>,
@@ -531,8 +531,11 @@ const SHELL: &str = "if command -v bash >/dev/null 2>&1; then exec bash -lc \"$1
 #[tool_router]
 impl Tools {
     #[tool(description = "Creates a box and waits until it runs. Returns the box: id, name, node, status, \
-        cpu, mem_gb, disk_gb, labels and lease. If it takes longer than 45 seconds (pulling a new image can), \
-        the call fails with a message: call create_box again with the same request_id to get the box.")]
+        cpu, mem_gb, disk_gb, labels and lease. Ask for the disk you need now, not the most you might need: \
+        disks on a node may not promise more than its storage holds, so a large disk can be refused (no_space) \
+        and takes room from other boxes. resize_box grows a disk later. If it takes longer than 45 seconds \
+        (pulling a new image can), the call fails with a message: call create_box again with the same \
+        request_id to get the box.")]
     async fn create_box(
         &self,
         context: RequestContext<RoleServer>,
@@ -591,9 +594,9 @@ impl Tools {
         Ok(Json(BoxList { boxes: boxes.into_iter().filter(|b| b.has_labels(&labels)).collect() }))
     }
 
-    #[tool(description = "Who this token is, its quota and what it uses (boxes, memory, CPU, disk), the \
-        largest box allowed, the default image, the nodes with their free memory and CPU load, and what \
-        boxes cannot do. Read it before planning work.")]
+    #[tool(description = "Who this token is, what its boxes use (boxes, memory, CPU, disk), the default \
+        image, the nodes with their free memory and CPU load, and what boxes cannot do. Read it before \
+        planning work.")]
     async fn info(&self, context: RequestContext<RoleServer>) -> Result<Json<Info>, String> {
         let api = self.api(&context)?;
         remote::require_node(&api, BOXES_SINCE, "info").await.map_err(text)?;
@@ -807,7 +810,7 @@ impl Tools {
     }
 
     #[tool(description = "Changes a running box's CPU cores and memory, and grows its disk (disks only \
-        grow). Memory counts against the quota. Returns the box.")]
+        grow). Returns the box.")]
     async fn resize_box(
         &self,
         context: RequestContext<RoleServer>,
@@ -929,7 +932,7 @@ impl Tools {
     router = self.tool_router,
     name = "proxbox",
     instructions = "Disposable Linux boxes (unprivileged LXC containers) on Proxmox VE. Read info first for \
-quota and limits. Create a box, run commands in it with exec (long ones go on as jobs: job_output), move \
+the nodes and what boxes cannot do. Create a box, run commands in it with exec (long ones go on as jobs: job_output), move \
 files with push_file and pull_file, and delete it when done. Set a box up once, then clone_box it, or \
 snapshot_box it before risky work. Label boxes to find and sweep your own: several agents may share one \
 token. A box is deleted after it has been idle for its lease (6 hours by default); every call on it, and \

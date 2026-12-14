@@ -57,7 +57,6 @@ struct Plan {
 struct Owned {
     resource: Resource,
     meta: BoxMeta,
-    memory_mb: u64,
 }
 
 /// What a create finds under the cluster lock.
@@ -110,9 +109,7 @@ impl Worker {
             WorkerOp::Members => cluster::members(&self.node).map(WorkerReply::Members).map_err(WorkerError::from),
             WorkerOp::Place => self.place().await.map(|node| WorkerReply::Placed { node }),
             WorkerOp::Nodes => self.nodes().await.map(WorkerReply::Nodes),
-            WorkerOp::Resize { owner, vmid, request } => {
-                self.resize(&owner, vmid, &request).await.map(WorkerReply::Created)
-            }
+            WorkerOp::Resize { vmid, request } => self.resize(vmid, &request).await.map(WorkerReply::Created),
             WorkerOp::Clone { owner, vmid, request } => {
                 self.clone_box(&owner, vmid, &request).await.map(WorkerReply::Created)
             }
@@ -336,12 +333,12 @@ impl Worker {
         }
         let template = self.ensure_image(&plan.image).await?;
 
-        // The cluster lock covers the request check, the quota check and the
-        // VMID choice, on every node, so two requests cannot both see room
-        // for one box. The cluster filesystem may drop a lock after 120
-        // seconds, so the work under it is cut off well before that, as
-        // Proxmox's own cfs_lock does. The reservation written under it
-        // stands for the box until the container exists.
+        // The cluster lock covers the check for an earlier attempt of the
+        // same request and the VMID choice, on every node, so two creates
+        // cannot pick the same VMID. The cluster filesystem may drop a lock
+        // after 120 seconds, so the work under it is cut off well before
+        // that, as Proxmox's own cfs_lock does. The reservation written
+        // under it stands for the box until the container exists.
         let lock = CreateLock::acquire().await?;
         let now = unix_now();
         let slot = tokio::time::timeout(CreateLock::HOLD, self.reserve_slot(owner, request, now)).await;
@@ -350,7 +347,7 @@ impl Worker {
             Err(_) => {
                 return Err(err(
                     ErrorKind::Failed,
-                    format!("the quota check took over {} seconds; retry", CreateLock::HOLD.as_secs()),
+                    format!("reserving a VMID took over {} seconds; retry", CreateLock::HOLD.as_secs()),
                 ));
             }
             Ok(Err(e)) => return Err(e),
@@ -380,7 +377,7 @@ impl Worker {
             ("ostemplate", template),
             ("hostname", hostname),
             ("cores", request.cpu.to_string()),
-            ("memory", (request.mem_gb * 1024).to_string()),
+            ("memory", (u64::from(request.mem_gb) * 1024).to_string()),
             ("swap", "0".into()),
             // `discard` gives the blocks of deleted files back to thin storage
             // (LVM-thin, sparse files) at once; without it a busy box holds
@@ -404,13 +401,12 @@ impl Worker {
         }
         .await;
         // The reservation stays after a successful create: the resource list
-        // other quota checks read is a cache, and it can miss the new box for
-        // a few seconds. Checks count a reservation once its box is listed,
-        // as that box; deleting the box removes it, or it expires. It goes
-        // at once only when Proxmox refused (`PveError::refused`) and the
-        // VMID is still free. An unanswered request, a 5xx answer or a task
-        // still running may yet make the container, so that reservation
-        // stays until it expires.
+        // other creates read is a cache, and it can miss the new box for a
+        // few seconds, so its VMID must stay taken. Deleting the box removes
+        // it, or it expires. It goes at once only when Proxmox refused
+        // (`PveError::refused`) and the VMID is still free. An unanswered
+        // request, a 5xx answer or a task still running may yet make the
+        // container, so that reservation stays until it expires.
         if let Err(e) = &created
             && e.refused()
             && matches!(self.pve.id_is_free(vmid).await, Ok(true))
@@ -429,7 +425,7 @@ impl Worker {
     }
 
     /// The work under the cluster create lock: an earlier box for the same
-    /// request, or a quota check and a reserved VMID for a new one.
+    /// request, or a reserved VMID for a new one.
     async fn reserve_slot(&self, owner: &str, request: &CreateRequest, now: i64) -> Result<Slot, WorkerError> {
         let reserved = cluster::reservations(now)?;
         let mut owned = self.owned_by(owner).await?;
@@ -442,22 +438,63 @@ impl Worker {
                 format!("request {} is still creating its box; retry in a moment", request.request_id),
             ));
         }
-        // Reservations whose container is listed count once, as the box.
-        let pending: Vec<&Reservation> = reserved
-            .iter()
-            .filter(|r| r.owner == owner && !owned.iter().any(|o| o.resource.vmid == Some(r.vmid)))
-            .collect();
-        self.check_quota(owner, &owned, &pending, request)?;
+        self.check_room(request.disk_gb, &reserved).await?;
         let vmid = self.free_vmid(&reserved).await?;
         cluster::reserve(&Reservation {
             vmid,
             owner: owner.to_owned(),
             request_id: request.request_id.clone(),
-            mem_gb: request.mem_gb,
+            storage: self.settings.rootfs_storage.clone(),
+            disk_gb: request.disk_gb,
             node: self.node.clone(),
             until: now + cluster::RESERVATION_SECS,
         })?;
         Ok(Slot::Reserved(vmid))
+    }
+
+    /// Refuses `disk_gb` more GB of disk when the disks on the box storage
+    /// would then add up to more than the storage holds. Thin storage lets
+    /// disks promise more than it has, and once their files fill it every
+    /// guest on it fails to write; keeping the promises within the storage
+    /// turns that into a refused create or resize. Counts the volumes of
+    /// every guest there, not only boxes, and the disks of boxes still being
+    /// created. Call it under the create lock.
+    async fn check_room(&self, disk_gb: u32, reserved: &[Reservation]) -> Result<(), WorkerError> {
+        let storage = &self.settings.rootfs_storage;
+        let base = format!("/nodes/{}/storage/{storage}", self.node);
+        let status = pvesh_get(&format!("{base}/status")).await?;
+        let capacity = status.get("total").and_then(Value::as_u64).unwrap_or(0);
+        let shared = matches!(status.get("shared"), Some(v) if v.as_u64() == Some(1) || v.as_bool() == Some(true));
+        let content = pvesh_get(&format!("{base}/content")).await?;
+        let mut vmids = Vec::new();
+        let mut given: u64 = 0;
+        for volume in content.as_array().into_iter().flatten() {
+            if !matches!(volume.get("content").and_then(Value::as_str), Some("rootdir" | "images")) {
+                continue;
+            }
+            given += volume.get("size").and_then(number).map_or(0, |n| n as u64);
+            vmids.extend(volume.get("vmid").and_then(number).map(|n| n as u64));
+        }
+        // A reservation counts until its box's volume shows in the listing.
+        given += reserved
+            .iter()
+            .filter(|r| r.storage == *storage && (shared || r.node == self.node))
+            .filter(|r| !vmids.contains(&u64::from(r.vmid)))
+            .map(|r| u64::from(r.disk_gb) << 30)
+            .sum::<u64>();
+        if given + (u64::from(disk_gb) << 30) > capacity {
+            return Err(err(
+                ErrorKind::NoSpace,
+                format!(
+                    "{storage} on {} holds {} GB and its disks already take {} GB, so a {disk_gb} GB disk does not \
+                     fit; delete a box, ask for a smaller disk and grow it later, or add storage",
+                    self.node,
+                    capacity >> 30,
+                    given.div_ceil(1 << 30),
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// The lowest free VMID that no other create has reserved. Proxmox's
@@ -473,38 +510,6 @@ impl Worker {
         Err(err(ErrorKind::Failed, "no free VMID among the next 1000"))
     }
 
-    /// Refuses a create that would take `owner` past the box count or total
-    /// memory limit. `pending` are the owner's boxes still being created.
-    fn check_quota(
-        &self,
-        owner: &str,
-        owned: &[Owned],
-        pending: &[&Reservation],
-        request: &CreateRequest,
-    ) -> Result<(), WorkerError> {
-        let s = &self.settings;
-        let count = u32::try_from(owned.len() + pending.len()).unwrap_or(u32::MAX);
-        if count >= s.max_boxes_per_token {
-            return Err(err(
-                ErrorKind::Quota,
-                format!("{owner} has {count} boxes; the limit is {}. Delete one first", s.max_boxes_per_token),
-            ));
-        }
-        let pending_mb: u64 = pending.iter().map(|r| u64::from(r.mem_gb) * 1024).sum();
-        let used_gb = (owned.iter().map(|o| o.memory_mb).sum::<u64>() + pending_mb).div_ceil(1024);
-        let limit = u64::from(s.max_mem_gb_per_token);
-        if used_gb + u64::from(request.mem_gb) > limit {
-            return Err(err(
-                ErrorKind::Quota,
-                format!(
-                    "{owner} has {used_gb} GB of memory in boxes; {} GB more would pass the limit of {limit} GB",
-                    request.mem_gb
-                ),
-            ));
-        }
-        Ok(())
-    }
-
     fn validate(&self, request: &CreateRequest) -> Result<Plan, WorkerError> {
         let invalid = |message: String| Err(err(ErrorKind::Invalid, message));
         let s = &self.settings;
@@ -514,14 +519,14 @@ impl Worker {
         if !id_ok {
             return invalid("request_id must be 1 to 64 letters, digits, '-' or '_'".into());
         }
-        if !(1..=s.max_cpu).contains(&request.cpu) {
-            return invalid(format!("cpu must be between 1 and {}", s.max_cpu));
+        if request.cpu == 0 {
+            return invalid("cpu must be at least 1".into());
         }
-        if !(1..=s.max_mem_gb).contains(&request.mem_gb) {
-            return invalid(format!("memory must be between 1 and {} GB", s.max_mem_gb));
+        if request.mem_gb == 0 {
+            return invalid("memory must be at least 1 GB".into());
         }
-        if !(1..=s.max_disk_gb).contains(&request.disk_gb) {
-            return invalid(format!("disk must be between 1 and {} GB", s.max_disk_gb));
+        if request.disk_gb == 0 {
+            return invalid("disk must be at least 1 GB".into());
         }
         let image = request.image.clone().unwrap_or_else(|| s.default_image.clone());
         if !valid_image(&image) {
@@ -548,7 +553,8 @@ impl Worker {
     }
 
     /// Every container in the pool that `owner` made, tagged or not: a
-    /// create may have stopped before tagging, and it still counts.
+    /// create may have stopped before tagging, and a retry of its request
+    /// must still find it.
     async fn owned_by(&self, owner: &str) -> Result<Vec<Owned>, WorkerError> {
         let mut owned = Vec::new();
         for resource in self.pve.guests().await?.into_iter().filter(Resource::in_pool) {
@@ -557,8 +563,7 @@ impl Worker {
             if let Some(meta) = meta_of(&config)
                 && meta.owner == owner
             {
-                let memory_mb = config.get("memory").and_then(Value::as_u64).unwrap_or(0);
-                owned.push(Owned { resource, meta, memory_mb });
+                owned.push(Owned { resource, meta });
             }
         }
         Ok(owned)
@@ -689,27 +694,17 @@ impl Worker {
     }
 
     /// Changes the CPU cores and memory of a running box, and grows its
-    /// disk. Memory counts against the owner's quota as for create.
-    async fn resize(&self, owner: &str, vmid: u32, request: &ResizeRequest) -> Result<BoxInfo, WorkerError> {
-        let s = &self.settings;
+    /// disk.
+    async fn resize(&self, vmid: u32, request: &ResizeRequest) -> Result<BoxInfo, WorkerError> {
         let invalid = |m: String| Err(err(ErrorKind::Invalid, m));
         if request.cpu.is_none() && request.mem_gb.is_none() && request.disk_gb.is_none() {
             return invalid("give cpu, mem_gb or disk_gb".into());
         }
-        if let Some(cpu) = request.cpu
-            && !(1..=s.max_cpu).contains(&cpu)
-        {
-            return invalid(format!("cpu must be between 1 and {}", s.max_cpu));
+        if request.cpu == Some(0) {
+            return invalid("cpu must be at least 1".into());
         }
-        if let Some(mem) = request.mem_gb
-            && !(1..=s.max_mem_gb).contains(&mem)
-        {
-            return invalid(format!("memory must be between 1 and {} GB", s.max_mem_gb));
-        }
-        if let Some(disk) = request.disk_gb
-            && !(1..=s.max_disk_gb).contains(&disk)
-        {
-            return invalid(format!("disk must be between 1 and {} GB", s.max_disk_gb));
+        if request.mem_gb == Some(0) {
+            return invalid("memory must be at least 1 GB".into());
         }
         self.local_box(vmid).await?;
         let base = format!("/nodes/{}/lxc/{vmid}", segment(&self.node));
@@ -720,11 +715,30 @@ impl Worker {
                 return invalid(format!("the disk is {now} GB; disks only grow"));
             }
             if disk > now {
-                let upid: String = self
-                    .pve
-                    .put(&format!("{base}/resize"), &[("disk", "rootfs".into()), ("size", format!("{disk}G"))])
-                    .await?;
-                self.pve.wait_task(&self.node, &upid, Duration::from_secs(600)).await?;
+                // Under the create lock until the resize task has grown the
+                // volume, so a create or resize elsewhere counts the new
+                // size. A resize that outlasts the lock's limit finishes
+                // outside it.
+                let lock = CreateLock::acquire().await?;
+                let deadline = tokio::time::Instant::now() + CreateLock::HOLD;
+                let start = async {
+                    self.check_room(disk - now, &cluster::reservations(unix_now())?).await?;
+                    let upid: String = self
+                        .pve
+                        .put(&format!("{base}/resize"), &[("disk", "rootfs".into()), ("size", format!("{disk}G"))])
+                        .await?;
+                    Ok::<_, WorkerError>(upid)
+                };
+                let upid = tokio::time::timeout_at(deadline, start)
+                    .await
+                    .unwrap_or_else(|_| Err(err(ErrorKind::Failed, "checking the storage took too long; retry")))?;
+                let wait = Duration::from_secs(600);
+                let finished = tokio::time::timeout_at(deadline, self.pve.wait_task(&self.node, &upid, wait)).await;
+                drop(lock);
+                match finished {
+                    Ok(result) => result?,
+                    Err(_) => self.pve.wait_task(&self.node, &upid, wait).await?,
+                }
             }
         }
         let mut form = Vec::new();
@@ -732,29 +746,7 @@ impl Worker {
             form.push(("cores", cpu.to_string()));
         }
         if let Some(mem) = request.mem_gb {
-            // The memory quota is checked under the create lock, so a
-            // create on another node cannot use the same room meanwhile.
-            let lock = CreateLock::acquire().await?;
-            let owned = self.owned_by(owner).await?;
-            let others_mb: u64 = owned.iter().filter(|o| o.resource.vmid != Some(vmid)).map(|o| o.memory_mb).sum();
-            let pending_mb: u64 = cluster::reservations(unix_now())?
-                .iter()
-                .filter(|r| r.owner == owner && !owned.iter().any(|o| o.resource.vmid == Some(r.vmid)))
-                .map(|r| u64::from(r.mem_gb) * 1024)
-                .sum();
-            let used_gb = (others_mb + pending_mb).div_ceil(1024);
-            let limit = u64::from(s.max_mem_gb_per_token);
-            if used_gb + u64::from(mem) > limit {
-                drop(lock);
-                return Err(err(
-                    ErrorKind::Quota,
-                    format!(
-                        "{owner} has {used_gb} GB of memory in other boxes; {mem} GB here would pass the limit of {limit} GB"
-                    ),
-                ));
-            }
-            let _: Value = self.pve.put(&format!("{base}/config"), &[("memory", (mem * 1024).to_string())]).await?;
-            drop(lock);
+            form.push(("memory", (u64::from(mem) * 1024).to_string()));
         }
         if !form.is_empty() {
             let _: Value = self.pve.put(&format!("{base}/config"), &form).await?;
@@ -764,7 +756,7 @@ impl Worker {
     }
 
     /// A new box with a full copy of box `vmid`'s disk, now or at a
-    /// snapshot, on this node. Counted against the quota like a create.
+    /// snapshot, on this node.
     async fn clone_box(&self, owner: &str, vmid: u32, request: &CloneRequest) -> Result<BoxInfo, WorkerError> {
         let source = self.local_box(vmid).await?;
         let config = self.pve.lxc_config(&self.node, vmid).await?;
@@ -777,8 +769,8 @@ impl Worker {
         {
             return Err(err(ErrorKind::Invalid, format!("{snapshot:?} is not a snapshot name")));
         }
-        // The new box asks for what the source has, so the quota and
-        // request checks of create apply unchanged.
+        // The new box asks for what the source has, so the request checks
+        // of create apply unchanged.
         let like = CreateRequest {
             request_id: request.request_id.clone(),
             name: request.name.clone(),
@@ -798,7 +790,7 @@ impl Worker {
         let slot = tokio::time::timeout(CreateLock::HOLD, self.reserve_slot(owner, &like, now)).await;
         drop(lock);
         let newid = match slot {
-            Err(_) => return Err(err(ErrorKind::Failed, "the quota check took too long; retry")),
+            Err(_) => return Err(err(ErrorKind::Failed, "reserving a VMID took too long; retry")),
             Ok(Err(e)) => return Err(e),
             Ok(Ok(Slot::Existing(resource))) => return self.finish_existing(resource).await,
             Ok(Ok(Slot::Reserved(newid))) => newid,
@@ -976,6 +968,21 @@ pub fn box_info(m: &BoxMeta, vmid: u32, node: &str, config: &HashMap<String, Val
 /// A config value Proxmox sends as a number or a numeric string.
 fn number(value: &Value) -> Option<f64> {
     value.as_f64().or_else(|| value.as_str().and_then(|s| s.parse().ok()))
+}
+
+/// `pvesh get PATH` as JSON. The worker runs as root, so this sees every
+/// guest's volumes; the service token sees only those of guests it may audit.
+async fn pvesh_get(path: &str) -> Result<Value, WorkerError> {
+    let failed = |m: String| err(ErrorKind::Failed, format!("pvesh get {path}: {m}"));
+    let out = tokio::process::Command::new("pvesh")
+        .args(["get", path, "--output-format", "json"])
+        .output()
+        .await
+        .map_err(|e| failed(e.to_string()))?;
+    if !out.status.success() {
+        return Err(failed(String::from_utf8_lossy(&out.stderr).trim().to_owned()));
+    }
+    serde_json::from_slice(&out.stdout).map_err(|e| failed(e.to_string()))
 }
 
 /// Size of the root disk in GB, from `rootfs: local-lvm:vm-100-disk-0,size=12G`.

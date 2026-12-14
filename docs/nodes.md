@@ -93,9 +93,6 @@ node: `systemctl restart proxbox`.
 | `zone`, `vnet` | `proxbox`, `proxbr0` | The box network |
 | `default_image` | `docker.io/library/debian:trixie` | Image when `create` names none |
 | `default_ttl_secs` | `21600` (6 hours) | Idle lease when `create` names none |
-| `max_cpu`, `max_mem_gb`, `max_disk_gb` | `16`, `64`, `200` | Largest box one request may ask for |
-| `max_boxes_per_token` | `10` | Most boxes one API token may have at once, on all nodes |
-| `max_mem_gb_per_token` | `64` | Most memory all of one token's boxes may have together |
 | `mcp_allowed_hosts` | empty | Extra host names `/mcp` answers to, such as a gateway or reverse proxy |
 
 `/mcp` already answers to each node's name, the addresses on its interfaces,
@@ -117,7 +114,7 @@ trusted for the same host name.
 Install the package on every node; run `init` on one. Nodes installed later
 pick up the token and settings on their own. A request for a box on another
 node is forwarded there; nodes check each other's certificate against the
-list in `/etc/pve`. Quotas and the create lock are cluster-wide.
+list in `/etc/pve`. The create lock is cluster-wide.
 
 ## Upgrades and logs
 

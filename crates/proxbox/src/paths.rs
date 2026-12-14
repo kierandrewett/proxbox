@@ -40,8 +40,8 @@ pub const PVE_NODES: &str = "/etc/pve/nodes";
 /// waiter asks.
 pub const CLUSTER_LOCKS: &str = "/etc/pve/priv/lock";
 
-/// Boxes being created, one file per VMID, so a quota check on any node
-/// counts them before their containers exist.
+/// Boxes being created, one file per VMID, so a create on any node skips
+/// their VMIDs before their containers exist.
 pub const RESERVATIONS: &str = "/etc/pve/priv/proxbox/reservations";
 
 /// System user that runs the network-facing half of `proxbox serve`.

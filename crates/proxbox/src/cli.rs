@@ -663,7 +663,7 @@ pub async fn sweep(context: Option<&str>, yes: bool, json: bool, labels: Vec<(St
     Ok(())
 }
 
-/// `proxbox info`: the context, the token, its quota use and the nodes.
+/// `proxbox info`: the context, the token, what its boxes use and the nodes.
 pub async fn info(context: Option<&str>, json: bool) -> anyhow::Result<()> {
     let saved = resolve_context(context)?;
     let api = Api::new(&saved)?;
@@ -673,14 +673,11 @@ pub async fn info(context: Option<&str>, json: bool) -> anyhow::Result<()> {
         ui::data(&serde_json::to_string_pretty(&info)?);
         return Ok(());
     }
-    let q = &info.quota;
+    let u = &info.usage;
     ui::detail("node", &format!("{} · proxbox {} · {}", info.node, info.version, saved.url));
     ui::detail("token", &format!("{}{}", info.token_id, if info.can_create { "" } else { " (no ProxboxUser role)" }));
-    ui::detail("boxes", &format!("{} of {}", q.boxes, q.max_boxes));
-    ui::detail("memory", &format!("{} of {} GB", q.mem_gb, q.max_mem_gb));
-    ui::detail("in use", &format!("{} CPU · {} GB disk", q.cpu, q.disk_gb));
-    let m = &info.max_box;
-    ui::detail("largest box", &format!("{} CPU · {} GB memory · {} GB disk", m.cpu, m.mem_gb, m.disk_gb));
+    ui::detail("boxes", &u.boxes.to_string());
+    ui::detail("in use", &format!("{} CPU · {} GB memory · {} GB disk", u.cpu, u.mem_gb, u.disk_gb));
     ui::detail("default image", &info.default_image);
     let rows: Vec<Vec<Cell>> = info
         .nodes

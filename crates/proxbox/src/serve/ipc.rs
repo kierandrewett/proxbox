@@ -85,7 +85,6 @@ pub enum WorkerOp {
     },
     /// Changes a box's CPU cores and memory and grows its disk.
     Resize {
-        owner: String,
         vmid: u32,
         request: ResizeRequest,
     },
@@ -166,8 +165,8 @@ pub struct WorkerError {
 pub enum ErrorKind {
     Invalid,
     NotFound,
-    /// The caller reached a quota.
-    Quota,
+    /// The disks on the box storage would add up to more than it holds.
+    NoSpace,
     /// The request clashes with one in progress, such as a create retried
     /// before the first attempt finished.
     Conflict,
