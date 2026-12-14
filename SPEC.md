@@ -398,7 +398,10 @@ stateDiagram-v2
   the storage's total, the request fails with 507 `no_space`. On thin
   storage this keeps a full pool from failing every guest's writes at once
   (csociety, 2026-12-14: 560 GB of disks on a 273 GiB pool). Boxes should
-  start with a small disk and grow it with `resize`.
+  start with a small disk and grow it with `resize`. A resize keeps the lock
+  until its task ends, at most the lock's 60 seconds; Proxmox grows the
+  volume first, so only a resize task that has not reached that step in 60
+  seconds leaves a window where another create counts the old size.
 
 ### Protocols
 
