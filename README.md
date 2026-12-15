@@ -306,10 +306,11 @@ is a full copy on the same node. `resize` changes CPU and memory at once;
 disks only grow. The node needs the clone and snapshot privileges that
 `proxbox init` from 0.7 grants.
 
-The disks on a node's box storage never add up to more than it holds, so a
-full storage cannot stop running boxes from writing. A create, clone or
-disk resize that would pass that fails with HTTP 507 `no_space`. Start with
-a small disk and grow it with `proxbox resize BOX --disk GB` when needed.
+A new disk must fit in the real free space of the node's box storage: a
+create, clone or disk resize that asks for more fails with HTTP 507
+`no_space`. Existing boxes count for what they use, so they can still grow
+into their disks and fill the storage; watch its use. Start with a small
+disk and grow it with `proxbox resize BOX --disk GB` when needed.
 
 ### Commands and files
 
@@ -505,7 +506,7 @@ proxbox exec "$ID" sh /root/ci.sh
 | `the node certificate is ..., not the expected ...` | The node has a new certificate (renewal or `pvecm updatecerts`). Check it in the web UI, then run `proxbox login` again. |
 | `token ... lacks VM.Audit, VM.Console, Pool.Audit on /pool/proxbox` | Grant the role: `pveum acl modify /pool/proxbox --roles ProxboxUser --tokens 'USER@REALM!NAME'`. |
 | `Proxmox rejected the API token` | Check the full token ID and the secret; tokens made with `--privsep 1` need their own ACL entry. |
-| `... so a N GB disk does not fit` (HTTP 507) | The box storage is fully promised. Delete a box, ask for a smaller disk and grow it later, or add storage. |
+| `... has N GB free, so a M GB disk does not fit` (HTTP 507) | The box storage is nearly full. Delete a box, ask for a smaller disk and grow it later, or add storage. |
 | `clone` or `snapshot`: `Permission check failed (... VM.Clone)` or `VM.Snapshot` | The service role is from before 0.7: run `proxbox init` on any node. |
 | `snapshot feature is not available` | The box's storage cannot snapshot (a directory or plain LVM). Use LVM-thin or ZFS for `--rootfs-storage`. |
 | `the datacenter firewall is off` | The admin turns it on, or runs `proxbox init --enable-firewall`. |

@@ -452,45 +452,40 @@ impl Worker {
         Ok(Slot::Reserved(vmid))
     }
 
-    /// Refuses `disk_gb` more GB of disk when the disks on the box storage
-    /// would then add up to more than the storage holds. Thin storage lets
-    /// disks promise more than it has, and once their files fill it every
-    /// guest on it fails to write; keeping the promises within the storage
-    /// turns that into a refused create or resize. Counts the volumes of
-    /// every guest there, not only boxes, and the disks of boxes still being
-    /// created. Call it under the create lock.
+    /// Refuses `disk_gb` more GB of disk when the box storage has less real
+    /// free space than that. Each existing guest counts for what it really
+    /// uses, as thin storage does; a disk of boxes still being created
+    /// counts in full until its volume exists, so two creates cannot both
+    /// take the same free space. Boxes can still grow into their disks later
+    /// and fill the storage; watch its use. Call it under the create lock.
     async fn check_room(&self, disk_gb: u32, reserved: &[Reservation]) -> Result<(), WorkerError> {
         let storage = &self.settings.rootfs_storage;
         let base = format!("/nodes/{}/storage/{storage}", self.node);
         let status = pvesh_get(&format!("{base}/status")).await?;
-        let capacity = status.get("total").and_then(Value::as_u64).unwrap_or(0);
+        let free = status.get("avail").and_then(number).map_or(0, |n| n as u64);
         let shared = matches!(status.get("shared"), Some(v) if v.as_u64() == Some(1) || v.as_bool() == Some(true));
         let content = pvesh_get(&format!("{base}/content")).await?;
-        let mut vmids = Vec::new();
-        let mut given: u64 = 0;
-        for volume in content.as_array().into_iter().flatten() {
-            if !matches!(volume.get("content").and_then(Value::as_str), Some("rootdir" | "images")) {
-                continue;
-            }
-            given += volume.get("size").and_then(number).map_or(0, |n| n as u64);
-            vmids.extend(volume.get("vmid").and_then(number).map(|n| n as u64));
-        }
-        // A reservation counts until its box's volume shows in the listing.
-        given += reserved
+        let vmids: Vec<u64> = content
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|volume| volume.get("vmid").and_then(number).map(|n| n as u64))
+            .collect();
+        let pending: u64 = reserved
             .iter()
             .filter(|r| r.storage == *storage && (shared || r.node == self.node))
             .filter(|r| !vmids.contains(&u64::from(r.vmid)))
             .map(|r| u64::from(r.disk_gb) << 30)
-            .sum::<u64>();
-        if given + (u64::from(disk_gb) << 30) > capacity {
+            .sum();
+        let room = free.saturating_sub(pending);
+        if u64::from(disk_gb) << 30 > room {
             return Err(err(
                 ErrorKind::NoSpace,
                 format!(
-                    "{storage} on {} holds {} GB and its disks already take {} GB, so a {disk_gb} GB disk does not \
-                     fit; delete a box, ask for a smaller disk and grow it later, or add storage",
+                    "{storage} on {} has {} GB free, so a {disk_gb} GB disk does not fit; delete a box, ask for a \
+                     smaller disk and grow it later, or add storage",
                     self.node,
-                    capacity >> 30,
-                    given.div_ceil(1 << 30),
+                    room >> 30,
                 ),
             ));
         }

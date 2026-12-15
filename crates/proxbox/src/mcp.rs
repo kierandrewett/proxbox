@@ -532,8 +532,8 @@ const SHELL: &str = "if command -v bash >/dev/null 2>&1; then exec bash -lc \"$1
 impl Tools {
     #[tool(description = "Creates a box and waits until it runs. Returns the box: id, name, node, status, \
         cpu, mem_gb, disk_gb, labels and lease. Ask for the disk you need now, not the most you might need: \
-        disks on a node may not promise more than its storage holds, so a large disk can be refused (no_space) \
-        and takes room from other boxes. resize_box grows a disk later. If it takes longer than 45 seconds \
+        a disk larger than the node's free storage is refused (no_space), and every box shares that storage. \
+        resize_box grows a disk later. If it takes longer than 45 seconds \
         (pulling a new image can), the call fails with a message: call create_box again with the same \
         request_id to get the box.")]
     async fn create_box(

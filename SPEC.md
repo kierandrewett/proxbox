@@ -1,6 +1,6 @@
 # Spec: proxbox
 
-Status: phases 1 to 5 are released, latest 0.9.0 (install, `init`, `login`,
+Status: phases 1 to 5 are released, latest 0.9.1 (install, `init`, `login`,
 `create`, `list`, `delete`, `exec`, `push`, `pull`, leases, reaper, `sweep`,
 firewall groups, forwarding between nodes, placement, a create lock across a
 cluster, MCP at `/mcp`, `proxbox mcp` and `proxbox mcp --listen`, `exec -t`
@@ -13,6 +13,7 @@ structured MCP output. 0.7.1 stops finished jobs filling the job limit.
 metadata is a checked `key = value` section in the Notes. 0.8.1 mounts box
 root disks with `discard`, so deleted files free thin storage. 0.9.0 removes
 the per-token quotas and the largest-box settings; `info` reports usage only.
+0.9.1 checks a new disk against the storage's real free space.
 
 ## Objective
 
@@ -390,18 +391,17 @@ stateDiagram-v2
   settings `max_boxes_per_token`, `max_mem_gb_per_token`, `max_cpu`,
   `max_mem_gb` and `max_disk_gb` limited them, and 0.9 ignores those keys in
   an existing settings file.
-- Disks never promise more than the box storage holds. Under the create
-  lock, a create, a clone and a disk resize add up the full size of every
-  guest volume on `rootfs_storage` (read with `pvesh` as root, since the
-  service token sees only the pool's guests) and the disks of reservations
-  whose volume does not exist yet. When the new disk would take that past
-  the storage's total, the request fails with 507 `no_space`. On thin
-  storage this keeps a full pool from failing every guest's writes at once
-  (csociety, 2026-12-14: 560 GB of disks on a 273 GiB pool). Boxes should
-  start with a small disk and grow it with `resize`. A resize keeps the lock
-  until its task ends, at most the lock's 60 seconds; Proxmox grows the
-  volume first, so only a resize task that has not reached that step in 60
-  seconds leaves a window where another create counts the old size.
+- A new disk must fit in the box storage's real free space. Under the create
+  lock, a create, a clone and a disk resize read the storage's free space
+  (`avail`) and take off the full disks of reservations whose volume does
+  not exist yet (`pvesh` as root lists the volumes). When the new disk, or
+  the growth of a resized one, is larger than what is left, the request fails
+  with 507 `no_space`. Existing guests count for what they really use, as
+  thin storage does, so they can still grow into their disks later and fill
+  the storage; the operator watches its use (csociety: a Grafana alert at
+  80%). 0.9.0 counted every volume's full size instead, which refused new
+  boxes on csociety while its pool was 42% full. A resize keeps the lock
+  until its task ends, at most the lock's 60 seconds.
 
 ### Protocols
 
