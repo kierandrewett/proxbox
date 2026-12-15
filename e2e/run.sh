@@ -543,8 +543,19 @@ if msg="$("$CLI" create --name "huge-$TOKEN_NAME" --cpu 1 --mem 1 --disk 100000 
     check "a 100000 GB disk is refused for lack of storage" fail
 else
     echo "$msg" >> "$LOG"
-    echo "$msg" | grep -q "does not fit" && check "a 100000 GB disk is refused for lack of storage" ok \
+    echo "$msg" | grep -q "does not fit" && echo "$msg" | grep -q "507" \
+        && check "a 100000 GB disk is refused for lack of storage (HTTP 507)" ok \
         || check "a 100000 GB disk is refused for lack of storage (got: $msg)" fail
+fi
+if [ -z "$S1" ]; then
+    check "growing a disk past the storage is refused (no box to grow)" fail
+elif msg="$("$CLI" resize "$S1" --disk 100000 2>&1)"; then
+    check "growing a disk past the storage is refused" fail
+else
+    echo "$msg" >> "$LOG"
+    echo "$msg" | grep -q "does not fit" && echo "$msg" | grep -q "507" \
+        && check "growing a disk past the storage is refused (HTTP 507)" ok \
+        || check "growing a disk past the storage is refused (got: $msg)" fail
 fi
 retired remove || check "the service restarts without the retired keys" fail
 
