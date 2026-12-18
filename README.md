@@ -507,7 +507,8 @@ proxbox exec "$ID" sh /root/ci.sh
 | `the node certificate is ..., not the expected ...` | The node has a new certificate (renewal or `pvecm updatecerts`). Check it in the web UI, then run `proxbox login` again. |
 | `token ... lacks VM.Audit, VM.Console, Pool.Audit on /pool/proxbox` | Grant the role: `pveum acl modify /pool/proxbox --roles ProxboxUser --tokens 'USER@REALM!NAME'`. |
 | `Proxmox rejected the API token` | Check the full token ID and the secret; tokens made with `--privsep 1` need their own ACL entry. |
-| `... has N GB free, so a M GB disk does not fit` (HTTP 507) | The box storage is nearly full. Delete a box, ask for a smaller disk and grow it later, or add storage. |
+| `... has N GB free, so a M GB disk does not fit` | The box storage is nearly full. Delete a box, ask for a smaller disk and grow it later, or add storage. |
+| `... is longer than 4d, the longest ttl` | Boxes cannot be kept. Use `--ttl 4d` or less; each `exec`, `push`, `pull` or `shell` starts the lease again. |
 | `clone` or `snapshot`: `Permission check failed (... VM.Clone)` or `VM.Snapshot` | The service role is from before 0.7: run `proxbox init` on any node. |
 | `snapshot feature is not available` | The box's storage cannot snapshot (a directory or plain LVM). Use LVM-thin or ZFS for `--rootfs-storage`. |
 | `the datacenter firewall is off` | The admin turns it on, or runs `proxbox init --enable-firewall`. |

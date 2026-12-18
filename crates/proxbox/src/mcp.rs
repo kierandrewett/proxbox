@@ -228,6 +228,9 @@ impl Tools {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+// Unknown fields are refused, not dropped: a caller that sends the removed
+// `keep` must not get an expiring box it thinks is kept.
+#[serde(deny_unknown_fields)]
 pub struct CreateParams {
     /// Box name: lower-case letters, digits and '-'. Default: box-<id>.
     name: Option<String>,
@@ -461,6 +464,7 @@ pub struct ResizeParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CloneParams {
     /// Box ID or name to copy.
     #[serde(rename = "box")]
@@ -537,7 +541,7 @@ impl Tools {
         Parameters(p): Parameters<CreateParams>,
     ) -> Result<Json<BoxInfo>, String> {
         let api = self.api(&context)?;
-        let ttl_secs = p.ttl.as_deref().map(crate::cli::parse_duration).transpose()?;
+        let ttl_secs = p.ttl.as_deref().map(crate::cli::parse_ttl).transpose()?;
         let labels = p.labels.unwrap_or_default();
         if !labels.is_empty() || p.user.is_some() {
             remote::require_node(&api, BOXES_SINCE, "labels and user").await.map_err(text)?;
@@ -824,7 +828,7 @@ impl Tools {
     ) -> Result<Json<BoxInfo>, String> {
         let api = self.api(&context)?;
         remote::require_node(&api, BOXES_SINCE, "clone_box").await.map_err(text)?;
-        let ttl_secs = p.ttl.as_deref().map(crate::cli::parse_duration).transpose()?;
+        let ttl_secs = p.ttl.as_deref().map(crate::cli::parse_ttl).transpose()?;
         let request = CloneRequest {
             request_id: p.request_id.unwrap_or_else(|| digest::random_hex(16)),
             name: p.name,

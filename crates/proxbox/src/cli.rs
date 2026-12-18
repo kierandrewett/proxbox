@@ -101,16 +101,31 @@ fn env_fingerprint() -> anyhow::Result<Option<String>> {
 }
 
 /// A node's answer with an error status, kept typed so a caller can pass the
-/// status on.
+/// status on. `message` is the node's own error text, or names the status
+/// when the answer had none (a proxy or a crash in between).
 #[derive(Debug)]
 pub struct HttpStatus {
     pub status: u16,
     pub message: String,
 }
 
+impl HttpStatus {
+    /// The error in a failed answer's `body`.
+    fn from_body(status: u16, body: &[u8]) -> Self {
+        let message = match serde_json::from_slice::<ErrorBody>(body) {
+            Ok(e) => e.error,
+            Err(_) => match String::from_utf8_lossy(body).trim() {
+                "" => format!("the node answered HTTP {status} without an error message"),
+                text => format!("the node answered HTTP {status}: {text}"),
+            },
+        };
+        Self { status, message }
+    }
+}
+
 impl std::fmt::Display for HttpStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} (HTTP {})", self.message, self.status)
+        f.write_str(&self.message)
     }
 }
 
@@ -158,10 +173,7 @@ impl Api {
             Ok((socket, _)) => Ok(socket),
             Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
                 let body = response.body().as_deref().unwrap_or_default();
-                let message = serde_json::from_slice::<ErrorBody>(body)
-                    .map(|e| e.error)
-                    .unwrap_or_else(|_| String::from_utf8_lossy(body).trim().to_owned());
-                bail!("{message} (HTTP {})", response.status().as_u16());
+                Err(HttpStatus::from_body(response.status().as_u16(), body).into())
             }
             Err(e) => Err(e).with_context(|| format!("WebSocket to {}{path} failed", self.base)),
         }
@@ -310,10 +322,7 @@ impl Api {
         let status = response.status();
         let bytes = response.bytes().await?;
         if !status.is_success() {
-            let message = serde_json::from_slice::<ErrorBody>(&bytes)
-                .map(|e| e.error)
-                .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).trim().to_owned());
-            return Err(HttpStatus { status: status.as_u16(), message }.into());
+            return Err(HttpStatus::from_body(status.as_u16(), &bytes).into());
         }
         if bytes.is_empty() {
             return Ok(serde_json::from_value(serde_json::Value::Null)?);
@@ -422,10 +431,13 @@ pub struct CreateArgs {
     /// Node to create the box on.
     #[arg(long)]
     node: Option<String>,
-    /// Idle time before the box is deleted, for example 30m, 6h or 2d; at
-    /// most 4d.
-    #[arg(long, value_parser = parse_duration)]
+    /// Idle time before the box is deleted, from 1m to 4d, for example 30m,
+    /// 6h or 2d. Each use of the box starts it again.
+    #[arg(long, value_parser = parse_ttl)]
     ttl: Option<u64>,
+    /// Removed in 0.10; kept hidden only to explain that.
+    #[arg(long, hide = true)]
+    keep: bool,
     /// Label to find the box by, as key=value. Repeat for more.
     #[arg(long = "label", value_name = "KEY=VALUE", value_parser = parse_label)]
     labels: Vec<(String, String)>,
@@ -458,7 +470,14 @@ fn label_map(labels: Vec<(String, String)>) -> anyhow::Result<BTreeMap<String, S
     Ok(map)
 }
 
+/// The error for `--keep`, which 0.10 removed.
+const NO_KEEP: &str = "boxes cannot be kept since proxbox 0.10; use --ttl 4d, the longest lease. \
+                       Each exec, push, pull or shell starts the lease again";
+
 pub async fn create(context: Option<&str>, args: CreateArgs) -> anyhow::Result<()> {
+    if args.keep {
+        bail!(NO_KEEP);
+    }
     let api = Api::new(&resolve_context(context)?)?;
     let labels = label_map(args.labels)?;
     if !labels.is_empty() || args.user.is_some() {
@@ -733,10 +752,13 @@ pub struct CloneArgs {
     /// Copy the box as it was at this snapshot.
     #[arg(long)]
     snapshot: Option<String>,
-    /// Idle time before the new box is deleted, for example 30m, 6h or 2d;
-    /// at most 4d.
-    #[arg(long, value_parser = parse_duration)]
+    /// Idle time before the new box is deleted, from 1m to 4d, for example
+    /// 30m, 6h or 2d. Each use of the box starts it again.
+    #[arg(long, value_parser = parse_ttl)]
     ttl: Option<u64>,
+    /// Removed in 0.10; kept hidden only to explain that.
+    #[arg(long, hide = true)]
+    keep: bool,
     /// Labels of the new box, as key=value; default: the source's.
     #[arg(long = "label", value_name = "KEY=VALUE", value_parser = parse_label)]
     labels: Vec<(String, String)>,
@@ -747,6 +769,9 @@ pub struct CloneArgs {
 
 /// `proxbox clone`: a new box with a full copy of another's disk.
 pub async fn clone(context: Option<&str>, args: CloneArgs) -> anyhow::Result<()> {
+    if args.keep {
+        bail!(NO_KEEP);
+    }
     let api = Api::new(&resolve_context(context)?)?;
     crate::remote::require_node(&api, BOXES_SINCE, "clone").await?;
     let request = CloneRequest {
@@ -888,6 +913,20 @@ pub(crate) fn parse_duration(input: &str) -> Result<u64, String> {
         _ => return Err(format!("{input:?} has an unknown unit; use s, m, h or d")),
     };
     n.checked_mul(scale).ok_or_else(|| format!("{input:?} is too long"))
+}
+
+/// Parses a box lease, for `--ttl` and the MCP `ttl`: a duration from 1
+/// minute to 4 days, checked here so the user hears why before any work.
+pub(crate) fn parse_ttl(input: &str) -> Result<u64, String> {
+    let secs = parse_duration(input)?;
+    let input = input.trim();
+    if secs < proxbox_api::meta::MIN_TTL_SECS {
+        return Err(format!("{input} is shorter than 1m, the shortest ttl"));
+    }
+    if secs > proxbox_api::meta::MAX_TTL_SECS {
+        return Err(format!("{input} is longer than 4d, the longest ttl; each use of the box starts its lease again"));
+    }
+    Ok(secs)
 }
 
 /// Accepts `host`, `host:port` or a full URL; fills in https and port 8009.

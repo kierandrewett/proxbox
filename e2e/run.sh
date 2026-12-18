@@ -543,8 +543,8 @@ if msg="$("$CLI" create --name "huge-$TOKEN_NAME" --cpu 1 --mem 1 --disk 100000 
     check "a 100000 GB disk is refused for lack of storage" fail
 else
     echo "$msg" >> "$LOG"
-    echo "$msg" | grep -q "does not fit" && echo "$msg" | grep -q "507" \
-        && check "a 100000 GB disk is refused for lack of storage (HTTP 507)" ok \
+    echo "$msg" | grep -q "does not fit" && ! echo "$msg" | grep -q "HTTP" \
+        && check "a 100000 GB disk is refused for lack of storage, with no HTTP status" ok \
         || check "a 100000 GB disk is refused for lack of storage (got: $msg)" fail
 fi
 if [ -z "$S1" ]; then
@@ -553,16 +553,41 @@ elif msg="$("$CLI" resize "$S1" --disk 100000 2>&1)"; then
     check "growing a disk past the storage is refused" fail
 else
     echo "$msg" >> "$LOG"
-    echo "$msg" | grep -q "does not fit" && echo "$msg" | grep -q "507" \
-        && check "growing a disk past the storage is refused (HTTP 507)" ok \
+    echo "$msg" | grep -q "does not fit" && ! echo "$msg" | grep -q "HTTP" \
+        && check "growing a disk past the storage is refused, with no HTTP status" ok \
         || check "growing a disk past the storage is refused (got: $msg)" fail
 fi
-log "no box can be kept: the CLI has no --keep and the node refuses keep from older clients"
-if "$CLI" create --name "kept-$TOKEN_NAME" --keep >>"$LOG" 2>&1; then
-    check "create --keep is not an option" fail
+log "no box can be kept: the CLI explains the removed --keep, refuses a ttl over 4 days itself, and the node refuses keep from older clients"
+before="$("$CLI" list --json 2>>"$LOG" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
+if msg="$("$CLI" create --name "kept-$TOKEN_NAME" --keep 2>&1)"; then
+    check "create --keep is refused" fail
 else
-    check "create --keep is not an option" ok
+    echo "$msg" >> "$LOG"
+    echo "$msg" | grep -q "cannot be kept since proxbox 0.10; use --ttl 4d" \
+        && check "create --keep is refused with the reason and --ttl 4d" ok \
+        || check "create --keep is refused (got: $msg)" fail
 fi
+if msg="$("$CLI" create --name "long-$TOKEN_NAME" --ttl 5d 2>&1)"; then
+    check "create --ttl 5d is refused" fail
+else
+    echo "$msg" >> "$LOG"
+    echo "$msg" | grep -q "5d is longer than 4d, the longest ttl" && ! echo "$msg" | grep -q "Creating" \
+        && check "create --ttl 5d is refused before any work, naming the longest ttl" ok \
+        || check "create --ttl 5d is refused (got: $msg)" fail
+fi
+if [ -z "$S1" ]; then
+    check "clone --keep is refused (no box to clone)" fail
+elif msg="$("$CLI" clone "$S1" --keep 2>&1)"; then
+    check "clone --keep is refused" fail
+else
+    echo "$msg" >> "$LOG"
+    echo "$msg" | grep -q "cannot be kept since proxbox 0.10" \
+        && check "clone --keep is refused with the reason" ok \
+        || check "clone --keep is refused (got: $msg)" fail
+fi
+after="$("$CLI" list --json 2>>"$LOG" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
+[ "$before" = "$after" ] && check "the refused creates and clone made no box" ok \
+    || check "the refused creates and clone made no box ($before boxes before, $after after)" fail
 kept_request() {
     curl -sk -o "$WORK/kept.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
         -H "Authorization: PVEAPIToken=$E2E_USER!$TOKEN_NAME=$SECRET" --data "$2" "$E2E_URL/api/v1/$1"

@@ -552,7 +552,7 @@ impl Worker {
         }
         let ttl_secs = request.ttl_secs.unwrap_or(s.default_ttl_secs);
         if !(meta::MIN_TTL_SECS..=meta::MAX_TTL_SECS).contains(&ttl_secs) {
-            return invalid("ttl must be between 1 minute and 4 days".into());
+            return invalid("ttl must be from 1 minute to 4 days; each use of a box starts its lease again".into());
         }
         validate_labels(&request.labels).map_err(|m| err(ErrorKind::Invalid, m))?;
         if let Some(user) = &request.user

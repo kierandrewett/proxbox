@@ -74,6 +74,12 @@ async def scenario(session, node):
               "labels": {"mcp": name}}
     if node:
         create["node"] = node
+    error, message = await call(session, "create_box", {"ttl": "5d"})
+    check("create_box with a 5d ttl is a tool error naming the longest ttl",
+          error and "longer than 4d, the longest ttl" in str(message) and "HTTP" not in str(message), str(message))
+    error, message = await call(session, "create_box", {"ttl": "30m", "keep": True})
+    check("create_box with the removed keep field is a tool error naming keep",
+          error and "keep" in str(message), str(message))
     error, made = await call(session, "create_box", create)
     check(f"create_box {name}{' on ' + node if node else ''}", not error and (not node or made.get("node") == node), str(made))
     if error:
@@ -82,6 +88,11 @@ async def scenario(session, node):
 
     error, again = await call(session, "create_box", create)
     check("create_box with the same request_id returns the same box", not error and again.get("id") == box, str(again))
+    before = await call(session, "list_boxes", {})
+    error, message = await call(session, "clone_box", {"box": box, "ttl": "30m", "keep": True})
+    after = await call(session, "list_boxes", {})
+    check("clone_box with the removed keep field is a tool error naming keep, and makes no box",
+          error and "keep" in str(message) and len(before[1]["boxes"]) == len(after[1]["boxes"]), str(message))
 
     error, ran = await call(session, "exec", {"box": box, "argv": ["sh", "-c", "echo out; echo err >&2; exit 3"]})
     check(
