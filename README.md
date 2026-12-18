@@ -277,8 +277,8 @@ step under way (such as pulling an image) and transfer progress. Set
 
 ### Leases
 
-- Every box has an idle lease: 6 hours by default, at most 4 days. No box
-  stays forever.
+- Every box is deleted after it is idle for its lease time: 6 hours by
+  default, at most 4 days. No box is exempt.
 - `create`, `exec`, `push` and `pull` each restart a box's lease.
 - A running `exec` or background job keeps the box alive.
 - Processes you start yourself and leave running in the box do not count;
