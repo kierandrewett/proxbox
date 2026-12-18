@@ -598,6 +598,12 @@ cat "$WORK/kept.json" >> "$LOG"
 [ "$code" = 400 ] && grep -q "cannot be kept" "$WORK/kept.json" \
     && check "the node refuses a create with keep (HTTP 400)" ok \
     || check "the node refuses a create with keep (HTTP $code)" fail
+code="$(kept_request boxes \
+    '{"request_id":"long-'"$TOKEN_NAME"'","name":null,"cpu":1,"mem_gb":1,"disk_gb":4,"image":null,"node":null,"ttl_secs":432000,"keep":false}')"
+cat "$WORK/kept.json" >> "$LOG"
+[ "$code" = 400 ] && grep -q "ttl must be from 1 minute to 4 days; each use of a box starts its lease again" "$WORK/kept.json" \
+    && check "the node refuses a 5-day ttl from an older client, with the limit (HTTP 400)" ok \
+    || check "the node refuses a 5-day ttl from an older client (HTTP $code)" fail
 if [ -z "$S1" ]; then
     check "the node refuses a clone with keep (no box to clone)" fail
 else
