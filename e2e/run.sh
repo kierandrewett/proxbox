@@ -652,10 +652,12 @@ mcp_client "mcp stdio" "$WORK/ca.pem" stdio "$CLI"
 mcp_client "mcp http" "$WORK/ca.pem" http "$E2E_URL/mcp" "$E2E_USER!$TOKEN_NAME=$SECRET"
 
 log "MCP over HTTP from another machine: proxbox mcp --listen, with the node from PROXBOX_URL and no saved context"
-BRIDGE=http://127.0.0.1:18080
+# E2E_BRIDGE_PORT: a free local port for the bridge (other tools may hold 18080).
+BRIDGE_PORT="${E2E_BRIDGE_PORT:-18080}"
+BRIDGE="http://127.0.0.1:$BRIDGE_PORT"
 mkdir -p "$WORK/no-config"
 XDG_CONFIG_HOME="$WORK/no-config" PROXBOX_URL="$E2E_URL" PROXBOX_FINGERPRINT="$FINGERPRINT" \
-    "$CLI" mcp --listen 127.0.0.1:18080 >>"$LOG" 2>&1 &
+    "$CLI" mcp --listen "127.0.0.1:$BRIDGE_PORT" >>"$LOG" 2>&1 &
 BRIDGE_PID=$!
 for _ in $(seq 1 20); do curl -s -o /dev/null "$BRIDGE/mcp" && break; sleep 0.5; done
 mcp_guards "mcp bridge" "$BRIDGE" "$E2E_USER!$TOKEN_NAME=$SECRET"
