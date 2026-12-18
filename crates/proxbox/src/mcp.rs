@@ -241,11 +241,8 @@ pub struct CreateParams {
     image: Option<String>,
     /// Proxmox node to create the box on. Default: the online node with the most free memory and least CPU load.
     node: Option<String>,
-    /// Idle time before the box is deleted, for example 30m, 6h or 2d. Default 6h.
+    /// Idle time before the box is deleted, for example 30m, 6h or 2d. Default 6h, at most 30d.
     ttl: Option<String>,
-    /// Never delete the box for being idle.
-    #[serde(default)]
-    keep: bool,
     /// Any unique string. A retry with the same request_id returns the same box instead of making another.
     request_id: Option<String>,
     /// Labels to find the box by later, for example {"project": "web"}.
@@ -472,10 +469,8 @@ pub struct CloneParams {
     name: Option<String>,
     /// Copy the box as it was at this snapshot instead of as it is now.
     snapshot: Option<String>,
-    /// Idle time before the new box is deleted, for example 6h. Default: the node's default.
+    /// Idle time before the new box is deleted, for example 6h, at most 30d. Default: the node's default.
     ttl: Option<String>,
-    #[serde(default)]
-    keep: bool,
     /// Labels of the new box. Default: the source's.
     labels: Option<BTreeMap<String, String>>,
     /// Any unique string; a retry with the same request_id returns the same box.
@@ -543,9 +538,6 @@ impl Tools {
     ) -> Result<Json<BoxInfo>, String> {
         let api = self.api(&context)?;
         let ttl_secs = p.ttl.as_deref().map(crate::cli::parse_duration).transpose()?;
-        if p.keep && ttl_secs.is_some() {
-            return Err("give ttl or keep, not both".into());
-        }
         let labels = p.labels.unwrap_or_default();
         if !labels.is_empty() || p.user.is_some() {
             remote::require_node(&api, BOXES_SINCE, "labels and user").await.map_err(text)?;
@@ -559,7 +551,7 @@ impl Tools {
             image: p.image,
             node: p.node,
             ttl_secs,
-            keep: p.keep,
+            keep: false,
             labels,
             user: p.user,
         };
@@ -838,7 +830,7 @@ impl Tools {
             name: p.name,
             snapshot: p.snapshot,
             ttl_secs,
-            keep: p.keep,
+            keep: false,
             labels: p.labels,
         };
         Ok(Json(api.clone_box(&p.target, &request).await.map_err(text)?))

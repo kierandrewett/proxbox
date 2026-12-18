@@ -43,6 +43,9 @@ pub struct CreateRequest {
     pub node: Option<String>,
     /// Idle lease in seconds. `None` uses the server default.
     pub ttl_secs: Option<u64>,
+    /// Always false: since 0.10 every box has an idle lease and nodes refuse
+    /// true. Clients still send the field because older nodes require it.
+    #[serde(default)]
     pub keep: bool,
     /// Labels to find the box by later, `key = value`. Needs 0.7
     /// (`BOXES_SINCE`).
@@ -75,7 +78,8 @@ pub struct BoxInfo {
     pub image: String,
     /// Unix seconds.
     pub created: i64,
-    /// Unix seconds when the idle lease ends. `None` for kept boxes.
+    /// Unix seconds when the idle lease ends. `None` only for a box that a
+    /// node before 0.10 kept, until a 0.10 node gives it a lease.
     pub lease_until: Option<i64>,
     /// Idle lease length in seconds.
     #[serde(default)]
@@ -508,6 +512,7 @@ pub struct CloneRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<String>,
     pub ttl_secs: Option<u64>,
+    /// Always false, as for create.
     #[serde(default)]
     pub keep: bool,
     /// Labels of the new box. `None` copies the source's.

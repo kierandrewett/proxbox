@@ -13,7 +13,8 @@ structured MCP output. 0.7.1 stops finished jobs filling the job limit.
 metadata is a checked `key = value` section in the Notes. 0.8.1 mounts box
 root disks with `discard`, so deleted files free thin storage. 0.9.0 removes
 the per-token quotas and the largest-box settings; `info` reports usage only.
-0.9.1 checks a new disk against the storage's real free space.
+0.9.1 checks a new disk against the storage's real free space. 0.10.0
+removes `--keep`: every box has an idle lease of at most 30 days.
 
 ## Objective
 
@@ -22,7 +23,7 @@ VE nodes, through a small, script-friendly command surface:
 
 ```text
 proxbox login URL
-proxbox create [--name N] [--cpu 2] [--mem 4] [--disk 12] [--image IMAGE] [--node NODE] [--ttl 6h | --keep]
+proxbox create [--name N] [--cpu 2] [--mem 4] [--disk 12] [--image IMAGE] [--node NODE] [--ttl 6h]
                [--label K=V]... [--user U] [--request-id ID]
 proxbox exec ID [-it | -d] [--user U] [--timeout S] [-w DIR] [-e K=V]... [--] COMMAND...
 proxbox jobs ID | logs [-f] ID JOB | kill ID JOB
@@ -157,7 +158,7 @@ The container's own Proxmox config is the only state:
 - a section at the end of the description (the Notes in the web UI): a
   fenced block named `proxbox` with one `key = value` line each for the
   format version, box ID, owner (token ID), request ID, image, created and
-  lease expiry as UTC times, lease length, keep flag, default user and
+  lease expiry as UTC times, lease length, default user and
   `label.<key>` labels, then `sha256` over the lines above it. A value that
   is empty, holds control characters, or starts or ends with a space or
   starts with `"` is a JSON string. A section that fails its checksum,
@@ -165,8 +166,12 @@ The container's own Proxmox config is the only state:
   "not a box". Notes above the section stay as they are.
 - Nodes before 0.8 wrote one line, `proxbox: {...}`, with the same fields as
   JSON. Newer nodes read it and replace it with a section at the first lease
-  renewal; a kept box has no renewals and keeps its line. Older nodes cannot
-  read a section, so upgrade every node of a cluster together.
+  renewal. Older nodes cannot read a section, so upgrade every node of a
+  cluster together.
+- Nodes before 0.10 could mark a box `keep = true`: never deleted for being
+  idle. 0.10 reads the mark and never writes it. The reaper gives such a box
+  a 30-day lease from the first time it sees it, once; after that the box is
+  ordinary and is deleted after 30 idle days.
 
 Only the service writes these fields; users have no privilege to edit them.
 Proxmox replicates container configs across the cluster, so every node sees
@@ -319,7 +324,8 @@ stateDiagram-v2
 - **Activity** is a lease. Every `create`, `exec`, `push`, `pull` and `shell`
   call renews it; a running `exec`, background job or attached `shell` holds
   it open. Processes started in the box by other means do not count; they
-  keep their box only with `--keep` or `--ttl`.
+  keep their box only with a longer `--ttl`. No box is ever exempt from its
+  lease: since 0.10 nodes refuse `keep` in create and clone requests.
 - Lease writes to the container description happen only when they move the
   lease end by at least a minute, so a busy box causes at most one write a
   minute. The worker also keeps the last use of each box, and its running
@@ -330,7 +336,7 @@ stateDiagram-v2
   between 1 minute and 30 days). Boxes made by 0.1 have no such field; their
   length is the gap between creation and their first lease end.
 - **Reaper:** every 30 seconds, each node's worker deletes its own boxes whose
-  lease expired, unless marked keep or busy. It touches only containers in the
+  lease expired, unless busy. It touches only containers in the
   `proxbox` pool with the `proxbox` tag and valid metadata.
 - **Sweep** deletes every box owned by the caller's token and nothing else.
   Boxes on other nodes are deleted through their nodes.

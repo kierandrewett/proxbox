@@ -21,8 +21,11 @@
 //! mistakes; it is not a signature.
 //!
 //! Nodes before 0.8 wrote one line, `proxbox: {json}`. proxbox still reads
-//! it, and the first lease renewal replaces it with a section (kept boxes
-//! have no renewals and keep the line).
+//! it, and the first lease renewal replaces it with a section.
+//!
+//! Nodes before 0.10 could mark a box `keep`, never deleted for being idle.
+//! proxbox still reads the mark but never writes it: the worker gives such a
+//! box an ordinary `MAX_TTL_SECS` lease the first time it sees it.
 //!
 //! The container config is the only state proxbox keeps. Only the service
 //! writes the section; users hold no privilege to edit container config.
@@ -47,6 +50,7 @@ pub const VERSION: u32 = 2;
 const JSON_VERSION: u32 = 1;
 
 /// Keys a section may hold besides `label.*` and the closing `sha256`.
+/// `keep` comes only from nodes before 0.10.
 const KEYS: [&str; 10] =
     ["v", "id", "owner", "request_id", "image", "created", "lease_until", "ttl_secs", "keep", "user"];
 
@@ -62,7 +66,10 @@ pub struct BoxMeta {
     pub created: i64,
     /// Unix seconds when the idle lease ends.
     pub lease_until: i64,
-    pub keep: bool,
+    /// True only for a box that a node before 0.10 marked keep. Read, never
+    /// written: the worker turns it into an ordinary lease.
+    #[serde(rename = "keep", default, skip_serializing)]
+    pub legacy_keep: bool,
     /// Idle lease length in seconds. Boxes made before 0.2 have no field;
     /// `ttl()` works it out for them.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -82,6 +89,9 @@ fn is_zero(n: &u64) -> bool {
 /// Shortest idle lease, in seconds.
 pub const MIN_TTL_SECS: u64 = 60;
 
+/// Longest idle lease, in seconds: 30 days.
+pub const MAX_TTL_SECS: u64 = 30 * 86_400;
+
 impl BoxMeta {
     /// The metadata section for this metadata, fences included.
     pub fn to_section(&self) -> String {
@@ -94,7 +104,6 @@ impl BoxMeta {
             format!("created = {}", utc_text(self.created)),
             format!("lease_until = {}", utc_text(self.lease_until)),
             format!("ttl_secs = {}", self.ttl_secs),
-            format!("keep = {}", self.keep),
         ];
         if let Some(user) = &self.user {
             lines.push(format!("user = {}", value_text(user)));
@@ -213,9 +222,9 @@ fn from_section(lines: &[&str]) -> Option<BoxMeta> {
         created: utc_parse(&fields.remove("created")?)?,
         lease_until: utc_parse(&fields.remove("lease_until")?)?,
         ttl_secs: fields.remove("ttl_secs")?.parse().ok()?,
-        keep: match fields.remove("keep")?.as_str() {
-            "true" => true,
-            "false" => false,
+        legacy_keep: match fields.remove("keep").as_deref() {
+            None | Some("false") => false,
+            Some("true") => true,
             _ => return None,
         },
         labels,
@@ -372,7 +381,7 @@ mod tests {
             image: "docker.io/library/debian:trixie".into(),
             created: 1_700_000_000,
             lease_until: 1_700_021_600,
-            keep: false,
+            legacy_keep: false,
             ttl_secs: 21_600,
             labels: std::collections::BTreeMap::new(),
             user: None,
@@ -473,7 +482,6 @@ mod tests {
         let mut meta = sample();
         meta.request_id = "line\nbreak \"and\" = more".into();
         meta.user = Some("dev".into());
-        meta.keep = true;
         for (k, v) in [("a", " padded "), ("b", ""), ("c", "\"quoted\""), ("d", "x = y"), ("e", "```"), ("f", "tab\t")]
         {
             meta.labels.insert(k.into(), v.into());

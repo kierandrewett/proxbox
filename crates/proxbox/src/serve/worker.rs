@@ -215,14 +215,21 @@ impl Worker {
         }
     }
 
+    /// Writes a full lease from now. A box that a node before 0.10 kept gets
+    /// the longest lease instead of its stored one, once; after that it is an
+    /// ordinary box.
     async fn write_lease(&self, vmid: u32) -> Result<(), WorkerError> {
         let config = self.pve.lxc_config(&self.node, vmid).await?;
         let Some(mut m) = meta_of(&config) else { return Ok(()) };
-        let ttl = m.ttl();
+        let ttl = if m.legacy_keep { meta::MAX_TTL_SECS } else { m.ttl() };
         let until = unix_now().saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX / 2));
-        if m.keep || until - m.lease_until < LEASE_WRITE_SECS {
+        if !m.legacy_keep && until - m.lease_until < LEASE_WRITE_SECS {
             return Ok(());
         }
+        if m.legacy_keep {
+            eprintln!("[lease] box {} (VMID {vmid}) was kept; it now has a {}-day idle lease", m.id, ttl / 86_400);
+        }
+        m.legacy_keep = false;
         m.lease_until = until;
         m.ttl_secs = ttl;
         let description = config.get("description").and_then(Value::as_str).unwrap_or_default();
@@ -267,7 +274,11 @@ impl Worker {
                 Seen::IdleSince(t) => Some(t),
                 Seen::Never => None,
             };
-            if m.keep || unix_now() < m.lease_end(last_used) {
+            if m.legacy_keep {
+                self.renew(vmid).await;
+                continue;
+            }
+            if unix_now() < m.lease_end(last_used) {
                 continue;
             }
             eprintln!("[reaper] box {} (VMID {vmid}, owner {}) is past its idle lease; deleting", m.id, m.owner);
@@ -364,7 +375,7 @@ impl Worker {
             image: plan.image.clone(),
             created: now,
             lease_until: now + i64::try_from(plan.ttl_secs).unwrap_or(i64::MAX / 2),
-            keep: request.keep,
+            legacy_keep: false,
             ttl_secs: plan.ttl_secs,
             labels: request.labels.clone(),
             user: request.user.clone(),
@@ -534,8 +545,11 @@ impl Worker {
                 "name must be 1 to 63 lower-case letters, digits or '-', not starting or ending with '-'".into(),
             );
         }
+        if request.keep {
+            return invalid("boxes cannot be kept since proxbox 0.10; give a ttl of up to 30 days".into());
+        }
         let ttl_secs = request.ttl_secs.unwrap_or(s.default_ttl_secs);
-        if !(60..=30 * 86_400).contains(&ttl_secs) {
+        if !(meta::MIN_TTL_SECS..=meta::MAX_TTL_SECS).contains(&ttl_secs) {
             return invalid("ttl must be between 1 minute and 30 days".into());
         }
         validate_labels(&request.labels).map_err(|m| err(ErrorKind::Invalid, m))?;
@@ -799,7 +813,7 @@ impl Worker {
             image: source.image.clone(),
             created: now,
             lease_until: now + i64::try_from(plan.ttl_secs).unwrap_or(i64::MAX / 2),
-            keep: like.keep,
+            legacy_keep: false,
             ttl_secs: plan.ttl_secs,
             labels: like.labels.clone(),
             user: like.user.clone(),
@@ -949,7 +963,7 @@ pub fn box_info(m: &BoxMeta, vmid: u32, node: &str, config: &HashMap<String, Val
         status,
         image: m.image.clone(),
         created: m.created,
-        lease_until: (!m.keep).then_some(m.lease_until),
+        lease_until: (!m.legacy_keep).then_some(m.lease_until),
         ttl_secs: m.ttl(),
         cpu: config.get("cores").and_then(number).map_or(0, |n| n as u32),
         mem_gb: config.get("memory").and_then(number).map_or(0, |mb| (mb as u32).div_ceil(1024)),

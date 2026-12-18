@@ -422,12 +422,10 @@ pub struct CreateArgs {
     /// Node to create the box on.
     #[arg(long)]
     node: Option<String>,
-    /// Idle time before the box is deleted, for example 30m, 6h or 2d.
-    #[arg(long, value_parser = parse_duration, conflicts_with = "keep")]
+    /// Idle time before the box is deleted, for example 30m, 6h or 2d; at
+    /// most 30d.
+    #[arg(long, value_parser = parse_duration)]
     ttl: Option<u64>,
-    /// Never delete the box for being idle.
-    #[arg(long)]
-    keep: bool,
     /// Label to find the box by, as key=value. Repeat for more.
     #[arg(long = "label", value_name = "KEY=VALUE", value_parser = parse_label)]
     labels: Vec<(String, String)>,
@@ -475,7 +473,7 @@ pub async fn create(context: Option<&str>, args: CreateArgs) -> anyhow::Result<(
         image: args.image,
         node: args.node,
         ttl_secs: args.ttl,
-        keep: args.keep,
+        keep: false,
         labels,
         user: args.user,
     };
@@ -498,11 +496,9 @@ pub async fn create(context: Option<&str>, args: CreateArgs) -> anyhow::Result<(
         ui::detail("user", user);
     }
     ui::detail("image", &info.image);
-    let lease = info.lease_until.map_or_else(
-        || "kept until you delete it".to_owned(),
-        |until| format!("deleted after {} idle", left(until - crate::serve::worker::unix_now())),
-    );
-    ui::detail("lease", &lease);
+    if let Some(until) = info.lease_until {
+        ui::detail("lease", &format!("deleted after {} idle", left(until - crate::serve::worker::unix_now())));
+    }
     ui::next(&format!("proxbox exec {} uname -a", info.name));
     // Scripts read the ID from stdout; at a terminal the summary shows it.
     if !ui::stdout_is_terminal() {
@@ -737,12 +733,10 @@ pub struct CloneArgs {
     /// Copy the box as it was at this snapshot.
     #[arg(long)]
     snapshot: Option<String>,
-    /// Idle time before the new box is deleted, for example 30m, 6h or 2d.
-    #[arg(long, value_parser = parse_duration, conflicts_with = "keep")]
+    /// Idle time before the new box is deleted, for example 30m, 6h or 2d;
+    /// at most 30d.
+    #[arg(long, value_parser = parse_duration)]
     ttl: Option<u64>,
-    /// Never delete the new box for being idle.
-    #[arg(long)]
-    keep: bool,
     /// Labels of the new box, as key=value; default: the source's.
     #[arg(long = "label", value_name = "KEY=VALUE", value_parser = parse_label)]
     labels: Vec<(String, String)>,
@@ -760,7 +754,7 @@ pub async fn clone(context: Option<&str>, args: CloneArgs) -> anyhow::Result<()>
         name: args.name,
         snapshot: args.snapshot,
         ttl_secs: args.ttl,
-        keep: args.keep,
+        keep: false,
         labels: (!args.labels.is_empty()).then(|| label_map(args.labels)).transpose()?,
     };
     let activity = ui::activity(format!("Cloning {}", args.id));

@@ -557,6 +557,31 @@ else
         && check "growing a disk past the storage is refused (HTTP 507)" ok \
         || check "growing a disk past the storage is refused (got: $msg)" fail
 fi
+log "no box can be kept: the CLI has no --keep and the node refuses keep from older clients"
+if "$CLI" create --name "kept-$TOKEN_NAME" --keep >>"$LOG" 2>&1; then
+    check "create --keep is not an option" fail
+else
+    check "create --keep is not an option" ok
+fi
+kept_request() {
+    curl -sk -o "$WORK/kept.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+        -H "Authorization: PVEAPIToken=$E2E_USER!$TOKEN_NAME=$SECRET" --data "$2" "$E2E_URL/api/v1/$1"
+}
+code="$(kept_request boxes \
+    '{"request_id":"kept-'"$TOKEN_NAME"'","name":null,"cpu":1,"mem_gb":1,"disk_gb":4,"image":null,"node":null,"ttl_secs":null,"keep":true}')"
+cat "$WORK/kept.json" >> "$LOG"
+[ "$code" = 400 ] && grep -q "cannot be kept" "$WORK/kept.json" \
+    && check "the node refuses a create with keep (HTTP 400)" ok \
+    || check "the node refuses a create with keep (HTTP $code)" fail
+if [ -z "$S1" ]; then
+    check "the node refuses a clone with keep (no box to clone)" fail
+else
+    code="$(kept_request "boxes/$S1/clone" '{"request_id":"keptc-'"$TOKEN_NAME"'","name":null,"ttl_secs":null,"keep":true}')"
+    cat "$WORK/kept.json" >> "$LOG"
+    [ "$code" = 400 ] && grep -q "cannot be kept" "$WORK/kept.json" \
+        && check "the node refuses a clone with keep (HTTP 400)" ok \
+        || check "the node refuses a clone with keep (HTTP $code)" fail
+fi
 retired remove || check "the service restarts without the retired keys" fail
 
 log "another token of the same user: list shows its box, nothing else may touch it; sweep deletes only the caller's boxes"
