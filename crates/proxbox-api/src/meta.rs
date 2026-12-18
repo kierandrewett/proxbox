@@ -89,8 +89,8 @@ fn is_zero(n: &u64) -> bool {
 /// Shortest idle lease, in seconds.
 pub const MIN_TTL_SECS: u64 = 60;
 
-/// Longest idle lease, in seconds: 30 days.
-pub const MAX_TTL_SECS: u64 = 30 * 86_400;
+/// Longest idle lease, in seconds: 4 days.
+pub const MAX_TTL_SECS: u64 = 4 * 86_400;
 
 impl BoxMeta {
     /// The metadata section for this metadata, fences included.
@@ -114,13 +114,16 @@ impl BoxMeta {
         sealed(lines)
     }
 
-    /// Idle lease length. A box made before the field existed got its first
-    /// lease at creation, so the gap between the two is its length.
+    /// Idle lease length, at most `MAX_TTL_SECS` even when an older node
+    /// stored more. A box made before the field existed got its first lease
+    /// at creation, so the gap between the two is its length.
     pub fn ttl(&self) -> u64 {
-        if self.ttl_secs > 0 {
-            return self.ttl_secs;
-        }
-        u64::try_from(self.lease_until.saturating_sub(self.created)).unwrap_or(0).max(MIN_TTL_SECS)
+        let ttl = if self.ttl_secs > 0 {
+            self.ttl_secs
+        } else {
+            u64::try_from(self.lease_until.saturating_sub(self.created)).unwrap_or(0).max(MIN_TTL_SECS)
+        };
+        ttl.min(MAX_TTL_SECS)
     }
 
     /// When the lease ends if the box was last used at `last_used`: the

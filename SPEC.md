@@ -14,7 +14,7 @@ metadata is a checked `key = value` section in the Notes. 0.8.1 mounts box
 root disks with `discard`, so deleted files free thin storage. 0.9.0 removes
 the per-token quotas and the largest-box settings; `info` reports usage only.
 0.9.1 checks a new disk against the storage's real free space. 0.10.0
-removes `--keep`: every box has an idle lease of at most 30 days.
+removes `--keep`: every box has an idle lease of at most 4 days.
 
 ## Objective
 
@@ -170,8 +170,8 @@ The container's own Proxmox config is the only state:
   cluster together.
 - Nodes before 0.10 could mark a box `keep = true`: never deleted for being
   idle. 0.10 reads the mark and never writes it. The reaper gives such a box
-  a 30-day lease from the first time it sees it, once; after that the box is
-  ordinary and is deleted after 30 idle days.
+  a 4-day lease from the first time it sees it, once; after that the box is
+  ordinary and is deleted after 4 idle days.
 
 Only the service writes these fields; users have no privilege to edit them.
 Proxmox replicates container configs across the cluster, so every node sees
@@ -333,8 +333,9 @@ stateDiagram-v2
   since the last write is never reaped early. After a service restart only
   the description counts, which can be up to a minute behind.
 - The lease length is stored with the box (`ttl_secs`, default 6 hours,
-  between 1 minute and 30 days). Boxes made by 0.1 have no such field; their
-  length is the gap between creation and their first lease end.
+  between 1 minute and 4 days; a longer length stored by an older node counts
+  as 4 days). Boxes made by 0.1 have no such field; their length is the gap
+  between creation and their first lease end.
 - **Reaper:** every 30 seconds, each node's worker deletes its own boxes whose
   lease expired, unless busy. It touches only containers in the
   `proxbox` pool with the `proxbox` tag and valid metadata.

@@ -216,18 +216,19 @@ impl Worker {
     }
 
     /// Writes a full lease from now. A box that a node before 0.10 kept gets
-    /// the longest lease instead of its stored one, once; after that it is an
-    /// ordinary box.
+    /// the longest lease; a box whose stored lease ends later than a full
+    /// lease from now gets that full lease. After that it is an ordinary box.
     async fn write_lease(&self, vmid: u32) -> Result<(), WorkerError> {
         let config = self.pve.lxc_config(&self.node, vmid).await?;
         let Some(mut m) = meta_of(&config) else { return Ok(()) };
         let ttl = if m.legacy_keep { meta::MAX_TTL_SECS } else { m.ttl() };
         let until = unix_now().saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX / 2));
-        if !m.legacy_keep && until - m.lease_until < LEASE_WRITE_SECS {
+        let too_long = m.lease_until > until;
+        if !m.legacy_keep && !too_long && until - m.lease_until < LEASE_WRITE_SECS {
             return Ok(());
         }
-        if m.legacy_keep {
-            eprintln!("[lease] box {} (VMID {vmid}) was kept; it now has a {}-day idle lease", m.id, ttl / 86_400);
+        if m.legacy_keep || too_long {
+            eprintln!("[lease] box {} (VMID {vmid}) had no lease or a longer one; it now ends in {ttl} s idle", m.id);
         }
         m.legacy_keep = false;
         m.lease_until = until;
@@ -274,7 +275,8 @@ impl Worker {
                 Seen::IdleSince(t) => Some(t),
                 Seen::Never => None,
             };
-            if m.legacy_keep {
+            let longest = unix_now().saturating_add(i64::try_from(meta::MAX_TTL_SECS).unwrap_or(i64::MAX / 2));
+            if m.legacy_keep || m.lease_until > longest {
                 self.renew(vmid).await;
                 continue;
             }
@@ -546,11 +548,11 @@ impl Worker {
             );
         }
         if request.keep {
-            return invalid("boxes cannot be kept since proxbox 0.10; give a ttl of up to 30 days".into());
+            return invalid("boxes cannot be kept since proxbox 0.10; give a ttl of up to 4 days".into());
         }
         let ttl_secs = request.ttl_secs.unwrap_or(s.default_ttl_secs);
         if !(meta::MIN_TTL_SECS..=meta::MAX_TTL_SECS).contains(&ttl_secs) {
-            return invalid("ttl must be between 1 minute and 30 days".into());
+            return invalid("ttl must be between 1 minute and 4 days".into());
         }
         validate_labels(&request.labels).map_err(|m| err(ErrorKind::Invalid, m))?;
         if let Some(user) = &request.user

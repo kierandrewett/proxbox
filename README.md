@@ -245,7 +245,7 @@ Replace `BOX` with a box ID or name.
 | --- | --- |
 | Make a box (prints its ID) | `proxbox create [--name N] [--cpu 2] [--mem 4] [--disk 12] [--image IMAGE]` |
 | Make a box on a given node | `proxbox create --node pve2` |
-| Keep a box for 30 minutes, 2 hours or 3 days of idle time (at most 30 days) | `proxbox create --ttl 30m` / `2h` / `3d` |
+| Keep a box for 30 minutes, 2 hours or 3 days of idle time (at most 4 days) | `proxbox create --ttl 30m` / `2h` / `3d` |
 | Label a box, give it a default user | `proxbox create --label project=web --user dev` |
 | List your boxes and your other tokens' boxes, or those with a label | `proxbox list [--label project=web]` |
 | See what your boxes use and the nodes | `proxbox info` |
@@ -277,7 +277,7 @@ step under way (such as pulling an image) and transfer progress. Set
 
 ### Leases
 
-- Every box has an idle lease: 6 hours by default, at most 30 days. No box
+- Every box has an idle lease: 6 hours by default, at most 4 days. No box
   stays forever.
 - `create`, `exec`, `push` and `pull` each restart a box's lease.
 - A running `exec` or background job keeps the box alive.

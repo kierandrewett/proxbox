@@ -241,7 +241,7 @@ pub struct CreateParams {
     image: Option<String>,
     /// Proxmox node to create the box on. Default: the online node with the most free memory and least CPU load.
     node: Option<String>,
-    /// Idle time before the box is deleted, for example 30m, 6h or 2d. Default 6h, at most 30d.
+    /// Idle time before the box is deleted, for example 30m, 6h or 2d. Default 6h, at most 4d.
     ttl: Option<String>,
     /// Any unique string. A retry with the same request_id returns the same box instead of making another.
     request_id: Option<String>,
@@ -469,7 +469,7 @@ pub struct CloneParams {
     name: Option<String>,
     /// Copy the box as it was at this snapshot instead of as it is now.
     snapshot: Option<String>,
-    /// Idle time before the new box is deleted, for example 6h, at most 30d. Default: the node's default.
+    /// Idle time before the new box is deleted, for example 6h, at most 4d. Default: the node's default.
     ttl: Option<String>,
     /// Labels of the new box. Default: the source's.
     labels: Option<BTreeMap<String, String>>,

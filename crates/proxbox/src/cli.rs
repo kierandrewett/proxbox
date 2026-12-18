@@ -423,7 +423,7 @@ pub struct CreateArgs {
     #[arg(long)]
     node: Option<String>,
     /// Idle time before the box is deleted, for example 30m, 6h or 2d; at
-    /// most 30d.
+    /// most 4d.
     #[arg(long, value_parser = parse_duration)]
     ttl: Option<u64>,
     /// Label to find the box by, as key=value. Repeat for more.
@@ -734,7 +734,7 @@ pub struct CloneArgs {
     #[arg(long)]
     snapshot: Option<String>,
     /// Idle time before the new box is deleted, for example 30m, 6h or 2d;
-    /// at most 30d.
+    /// at most 4d.
     #[arg(long, value_parser = parse_duration)]
     ttl: Option<u64>,
     /// Labels of the new box, as key=value; default: the source's.
