@@ -1,6 +1,6 @@
 # Spec: proxbox
 
-Status: phases 1 to 5 are released, latest 0.10.1 (install, `init`, `login`,
+Status: phases 1 to 5 are released, latest 0.10.2 (install, `init`, `login`,
 `create`, `list`, `delete`, `exec`, `push`, `pull`, leases, reaper, `sweep`,
 firewall groups, forwarding between nodes, placement, a create lock across a
 cluster, MCP at `/mcp`, `proxbox mcp` and `proxbox mcp --listen`, `exec -t`
@@ -16,6 +16,7 @@ the per-token quotas and the largest-box settings; `info` reports usage only.
 0.9.1 checks a new disk against the storage's real free space. 0.10.0
 removes `--keep`: every box has an idle lease of at most 4 days. 0.10.1
 refuses a ttl over 4 days in the client and explains a removed `--keep`.
+0.10.2 finds the box of a request without reading every box one by one.
 
 ## Objective
 
