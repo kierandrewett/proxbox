@@ -16,6 +16,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
+use futures_util::StreamExt;
 use proxbox_api::pve::{Pve, Resource, segment};
 use proxbox_api::types::{
     API_VERSION, BoxInfo, CloneRequest, CreateEvent, CreateRequest, ErrorBody, Info, JobOutput, JobRequest, NDJSON,
@@ -251,16 +252,30 @@ fn user_of(token_id: &str) -> &str {
 /// from each container, because the list is a cache that lags behind starts
 /// and stops.
 async fn user_boxes(caller: &Caller) -> Result<Vec<BoxInfo>, ApiError> {
+    let resources = caller.pve.guests().await?.into_iter().filter(Resource::is_box);
+    read_boxes(caller, resources).await
+}
+
+/// How many container reads `read_boxes` keeps in flight. Reading them one
+/// after another made every request take two Proxmox API calls per box.
+const PARALLEL_READS: usize = 8;
+
+/// The caller's user's boxes among `resources`, each read from its own
+/// config and status, sorted by creation time.
+async fn read_boxes(caller: &Caller, resources: impl Iterator<Item = Resource>) -> Result<Vec<BoxInfo>, ApiError> {
     let user = user_of(&caller.token_id);
+    let reads = resources.filter_map(|resource| {
+        let (Some(node), Some(vmid)) = (resource.node, resource.vmid) else { return None };
+        Some(async move {
+            let config = caller.pve.lxc_config(&node, vmid).await?;
+            let status = caller.pve.lxc_status(&node, vmid).await?;
+            Ok::<_, proxbox_api::pve::PveError>((node, vmid, config, status))
+        })
+    });
+    let results: Vec<_> = futures_util::stream::iter(reads).buffer_unordered(PARALLEL_READS).collect().await;
     let mut boxes = Vec::new();
-    for resource in caller.pve.guests().await?.into_iter().filter(Resource::is_box) {
-        let (Some(node), Some(vmid)) = (&resource.node, resource.vmid) else { continue };
-        let read = async {
-            let config = caller.pve.lxc_config(node, vmid).await?;
-            let status = caller.pve.lxc_status(node, vmid).await?;
-            Ok::<_, proxbox_api::pve::PveError>((config, status))
-        };
-        let (config, status) = match read.await {
+    for result in results {
+        let (node, vmid, config, status) = match result {
             Ok(found) => found,
             // The box went away or the caller may not read it: not theirs to list.
             Err(e) if matches!(e.status(), Some(403 | 404 | 500)) => continue,
@@ -269,7 +284,7 @@ async fn user_boxes(caller: &Caller) -> Result<Vec<BoxInfo>, ApiError> {
         if let Some(m) = meta_of(&config)
             && user_of(&m.owner) == user
         {
-            boxes.push(box_info(&m, vmid, node, &config, status));
+            boxes.push(box_info(&m, vmid, &node, &config, status));
         }
     }
     boxes.sort_by_key(|b| b.created);
@@ -524,7 +539,17 @@ async fn sweep(
 /// The caller's box named `key` (ID or name). A box of another token of the
 /// same user is listed but refused here, with its owner in the message.
 async fn owned_box(caller: &Caller, key: &str) -> Result<BoxInfo, ApiError> {
-    let (mut mine, theirs): (Vec<BoxInfo>, Vec<BoxInfo>) = user_boxes(caller)
+    // A key that cannot be a box ID can only be a name, and the resource list
+    // carries each container's hostname: read only the containers it names.
+    // A container the list shows without a name is read too.
+    let by_name_only = !proxbox_api::meta::valid_id(key);
+    let candidates = caller
+        .pve
+        .guests()
+        .await?
+        .into_iter()
+        .filter(|r| r.is_box() && (!by_name_only || r.name.as_deref().is_none_or(|name| name == key)));
+    let (mut mine, theirs): (Vec<BoxInfo>, Vec<BoxInfo>) = read_boxes(caller, candidates)
         .await?
         .into_iter()
         .filter(|b| b.id == key || b.name == key)
