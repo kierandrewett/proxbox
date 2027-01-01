@@ -78,12 +78,18 @@ pub struct BoxInfo {
     pub image: String,
     /// Unix seconds.
     pub created: i64,
-    /// Unix seconds when the idle lease ends. `None` only for a box that a
-    /// node before 0.10 kept, until a 0.10 node gives it a lease.
+    /// Unix seconds when the box is deleted unless used again: the idle
+    /// lease end, never later than `max_age_secs` after `created`. `None`
+    /// only for a box that a node before 0.10 kept, until a 0.10 node gives
+    /// it a lease.
     pub lease_until: Option<i64>,
     /// Idle lease length in seconds.
     #[serde(default)]
     pub ttl_secs: u64,
+    /// Age in seconds at which the box is deleted, however much it is used.
+    /// 0 from nodes before 0.11, which have no such limit.
+    #[serde(default)]
+    pub max_age_secs: u64,
     /// CPU cores.
     #[serde(default)]
     pub cpu: u32,
@@ -141,6 +147,10 @@ pub struct Info {
     pub default_image: String,
     /// Idle lease `create` uses when it names none, in seconds.
     pub default_ttl_secs: u64,
+    /// Age in seconds at which a box is deleted, however much it is used. 0
+    /// from nodes before 0.11, which have no such limit.
+    #[serde(default)]
+    pub max_age_secs: u64,
     pub nodes: Vec<NodeStatus>,
     /// What boxes cannot do, for agents planning work in them.
     pub limits: Vec<String>,

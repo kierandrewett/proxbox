@@ -244,7 +244,7 @@ pub struct CreateParams {
     image: Option<String>,
     /// Proxmox node to create the box on. Default: the online node with the most free memory and least CPU load.
     node: Option<String>,
-    /// Idle time before the box is deleted, for example 30m, 6h or 2d. Default 6h, at most 4d.
+    /// Idle time before the box is deleted, for example 30m or 6h. Default 6h, at most the node's maximum box age (1d by default).
     ttl: Option<String>,
     /// Any unique string. A retry with the same request_id returns the same box instead of making another.
     request_id: Option<String>,
@@ -473,7 +473,7 @@ pub struct CloneParams {
     name: Option<String>,
     /// Copy the box as it was at this snapshot instead of as it is now.
     snapshot: Option<String>,
-    /// Idle time before the new box is deleted, for example 6h, at most 4d. Default: the node's default.
+    /// Idle time before the new box is deleted, for example 6h, at most the node's maximum box age. Default: the node's default.
     ttl: Option<String>,
     /// Labels of the new box. Default: the source's.
     labels: Option<BTreeMap<String, String>>,
@@ -932,7 +932,8 @@ the nodes and what boxes cannot do. Create a box, run commands in it with exec (
 files with push_file and pull_file, and delete it when done. Set a box up once, then clone_box it, or \
 snapshot_box it before risky work. Label boxes to find and sweep your own: several agents may share one \
 token. A box is deleted after it has been idle for its lease (6 hours by default); every call on it, and \
-every running job, renews the lease. Boxes reach the internet but not the Proxmox nodes or private networks."
+every running job, renews the lease. A box is also deleted at the node's maximum box age (1 day by default) however \
+much it is used: make a new box for each task. Boxes reach the internet but not the Proxmox nodes or private networks."
 )]
 impl ServerHandler for Tools {}
 

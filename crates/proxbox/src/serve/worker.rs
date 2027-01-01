@@ -22,6 +22,7 @@ use super::cluster::{self, CreateLock, Reservation};
 use super::fdpass::{self, FdInbox};
 use super::ipc::{ErrorKind, SnapshotAction, WorkerError, WorkerOp, WorkerReply, err};
 use super::lease::{Activity, Seen};
+use crate::cli::duration_text;
 use crate::settings::Settings;
 use crate::{firewall, paths};
 
@@ -215,14 +216,17 @@ impl Worker {
         }
     }
 
-    /// Writes a full lease from now. A box that a node before 0.10 kept gets
-    /// the longest lease; a box whose stored lease ends later than a full
-    /// lease from now gets that full lease. After that it is an ordinary box.
+    /// Writes a full lease from now, cut short at the box's maximum age. A
+    /// box that a node before 0.10 kept gets the longest lease; a box whose
+    /// stored lease ends later than a full lease from now gets that full
+    /// lease. After that it is an ordinary box.
     async fn write_lease(&self, vmid: u32) -> Result<(), WorkerError> {
         let config = self.pve.lxc_config(&self.node, vmid).await?;
         let Some(mut m) = meta_of(&config) else { return Ok(()) };
         let ttl = if m.legacy_keep { meta::MAX_TTL_SECS } else { m.ttl() };
-        let until = unix_now().saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX / 2));
+        let until = unix_now()
+            .saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX / 2))
+            .min(m.age_end(self.settings.max_age_secs));
         let too_long = m.lease_until > until;
         if !m.legacy_keep && !too_long && until - m.lease_until < LEASE_WRITE_SECS {
             return Ok(());
@@ -270,20 +274,25 @@ impl Worker {
                 }
             };
             let Some(m) = meta_of(&config) else { continue };
-            let last_used = match self.activity.seen(vmid) {
-                Seen::Busy => continue,
-                Seen::IdleSince(t) => Some(t),
-                Seen::Never => None,
-            };
-            let longest = unix_now().saturating_add(i64::try_from(meta::MAX_TTL_SECS).unwrap_or(i64::MAX / 2));
-            if m.legacy_keep || m.lease_until > longest {
-                self.renew(vmid).await;
-                continue;
+            // The maximum age holds even while the box is in use.
+            let too_old = unix_now() >= m.age_end(self.settings.max_age_secs);
+            if !too_old {
+                let last_used = match self.activity.seen(vmid) {
+                    Seen::Busy => continue,
+                    Seen::IdleSince(t) => Some(t),
+                    Seen::Never => None,
+                };
+                let longest = unix_now().saturating_add(i64::try_from(meta::MAX_TTL_SECS).unwrap_or(i64::MAX / 2));
+                if m.legacy_keep || m.lease_until > longest {
+                    self.renew(vmid).await;
+                    continue;
+                }
+                if unix_now() < m.lease_end(last_used) {
+                    continue;
+                }
             }
-            if unix_now() < m.lease_end(last_used) {
-                continue;
-            }
-            eprintln!("[reaper] box {} (VMID {vmid}, owner {}) is past its idle lease; deleting", m.id, m.owner);
+            let why = if too_old { "has reached its maximum age" } else { "is past its idle lease" };
+            eprintln!("[reaper] box {} (VMID {vmid}, owner {}) {why}; deleting", m.id, m.owner);
             match self.destroy(node, vmid).await {
                 Ok(()) => self.activity.forget(vmid),
                 Err(e) => eprintln!("[reaper] cannot delete VMID {vmid}: {}", e.message),
@@ -548,11 +557,17 @@ impl Worker {
             );
         }
         if request.keep {
-            return invalid("boxes cannot be kept since proxbox 0.10; give a ttl of up to 4 days".into());
+            return invalid("boxes cannot be kept since proxbox 0.10; give a ttl instead".into());
         }
         let ttl_secs = request.ttl_secs.unwrap_or(s.default_ttl_secs);
-        if !(meta::MIN_TTL_SECS..=meta::MAX_TTL_SECS).contains(&ttl_secs) {
-            return invalid("ttl must be from 1 minute to 4 days; each use of a box starts its lease again".into());
+        let longest = meta::MAX_TTL_SECS.min(s.max_age_secs);
+        if !(meta::MIN_TTL_SECS..=longest).contains(&ttl_secs) {
+            return invalid(format!(
+                "ttl must be from 1 minute to {}; each use of a box starts its lease again, but a box is deleted {} \
+                 after it is made however much it is used",
+                duration_text(longest),
+                duration_text(s.max_age_secs),
+            ));
         }
         validate_labels(&request.labels).map_err(|m| err(ErrorKind::Invalid, m))?;
         if let Some(user) = &request.user
@@ -946,7 +961,7 @@ impl Worker {
         let config = self.pve.lxc_config(&node, vmid).await?;
         let m = meta_of(&config).ok_or_else(|| err(ErrorKind::Failed, format!("VMID {vmid} lost its metadata")))?;
         let status = self.pve.lxc_status(&node, vmid).await?;
-        Ok(box_info(&m, vmid, &node, &config, status))
+        Ok(box_info(&m, vmid, &node, &config, status, self.settings.max_age_secs))
     }
 }
 
@@ -956,7 +971,14 @@ fn transferred(t: Transferred) -> WorkerReply {
 
 /// Builds the API view of a box from its own config and live status, not
 /// from the cluster resource cache.
-pub fn box_info(m: &BoxMeta, vmid: u32, node: &str, config: &HashMap<String, Value>, status: String) -> BoxInfo {
+pub fn box_info(
+    m: &BoxMeta,
+    vmid: u32,
+    node: &str,
+    config: &HashMap<String, Value>,
+    status: String,
+    max_age_secs: u64,
+) -> BoxInfo {
     BoxInfo {
         id: m.id.clone(),
         name: config.get("hostname").and_then(Value::as_str).unwrap_or_default().to_owned(),
@@ -965,8 +987,9 @@ pub fn box_info(m: &BoxMeta, vmid: u32, node: &str, config: &HashMap<String, Val
         status,
         image: m.image.clone(),
         created: m.created,
-        lease_until: (!m.legacy_keep).then_some(m.lease_until),
+        lease_until: (!m.legacy_keep).then(|| m.lease_until.min(m.age_end(max_age_secs))),
         ttl_secs: m.ttl(),
+        max_age_secs,
         cpu: config.get("cores").and_then(number).map_or(0, |n| n as u32),
         mem_gb: config.get("memory").and_then(number).map_or(0, |mb| (mb as u32).div_ceil(1024)),
         disk_gb: disk_gb(config),

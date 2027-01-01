@@ -93,6 +93,7 @@ node: `systemctl restart proxbox`.
 | `zone`, `vnet` | `proxbox`, `proxbr0` | The box network |
 | `default_image` | `docker.io/library/debian:trixie` | Image when `create` names none |
 | `default_ttl_secs` | `21600` (6 hours) | Idle lease when `create` names none |
+| `max_age_secs` | `86400` (1 day) | Age at which a box is deleted, however much it is used. At least 60, and not shorter than `default_ttl_secs` |
 | `mcp_allowed_hosts` | empty | Extra host names `/mcp` answers to, such as a gateway or reverse proxy |
 
 `/mcp` already answers to each node's name, the addresses on its interfaces,

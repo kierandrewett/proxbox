@@ -133,6 +133,12 @@ impl BoxMeta {
         last_used.map_or(self.lease_until, |t| self.lease_until.max(t.saturating_add(ttl)))
     }
 
+    /// When the box is deleted however much it is used: `max_age_secs`
+    /// after it was made. No lease runs past it.
+    pub fn age_end(&self, max_age_secs: u64) -> i64 {
+        self.created.saturating_add(i64::try_from(max_age_secs).unwrap_or(i64::MAX / 2))
+    }
+
     /// `description` with its metadata (an old JSON line or a section)
     /// taken out and this metadata's section put at the end. Other lines
     /// stay as they are.

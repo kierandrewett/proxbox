@@ -20,7 +20,7 @@ experiments, and work an AI agent should not do on your own machine.
 - **Safe file copies:** `push` and `pull` check every file's SHA-256 at both
   ends.
 - **Self-cleaning:** a box is deleted after it has been idle for its lease
-  (6 hours by default).
+  (6 hours by default), and 1 day after it was made however much it is used.
 - **Isolated:** a box reaches the internet, but not your Proxmox nodes, your
   other boxes or your private networks, and nothing can connect into it.
   See [Box network](#box-network).
@@ -245,7 +245,7 @@ Replace `BOX` with a box ID or name.
 | --- | --- |
 | Make a box (prints its ID) | `proxbox create [--name N] [--cpu 2] [--mem 4] [--disk 12] [--image IMAGE]` |
 | Make a box on a given node | `proxbox create --node pve2` |
-| Keep a box for 30 minutes, 2 hours or 3 days of idle time (at most 4 days) | `proxbox create --ttl 30m` / `2h` / `3d` |
+| Keep a box for 30 minutes or 2 hours of idle time (at most the maximum box age, 1 day by default) | `proxbox create --ttl 30m` / `2h` |
 | Label a box, give it a default user | `proxbox create --label project=web --user dev` |
 | List your boxes and your other tokens' boxes, or those with a label | `proxbox list [--label project=web]` |
 | See what your boxes use and the nodes | `proxbox info` |
@@ -278,12 +278,18 @@ step under way (such as pulling an image) and transfer progress. Set
 ### Leases
 
 - Every box is deleted after it is idle for its lease time: 6 hours by
-  default, at most 4 days. No box is exempt.
-- `create`, `exec`, `push` and `pull` each restart a box's lease.
-- A running `exec` or background job keeps the box alive.
+  default. No box is exempt.
+- Every box is also deleted at the maximum box age, 1 day after it was made
+  by default, even while it is in use. Boxes are for one task: make a new box
+  for the next one. `proxbox info` shows the node's maximum age.
+- `create`, `exec`, `push` and `pull` each restart a box's lease, but never
+  past the maximum age.
+- A running `exec` or background job keeps the box alive until the maximum
+  age.
 - Processes you start yourself and leave running in the box do not count;
   start them with `exec -d` instead, or use a longer `--ttl`.
-- `list` shows the idle time left.
+- `list` shows the time left: the idle lease or the maximum age, whichever
+  ends first.
 - `sweep` deletes every box of your token, or with `--label` only the boxes
   with those labels. It asks first at a terminal; `--yes` skips the question.
   Several people or agents can share one token, so prefer labels.
@@ -508,7 +514,7 @@ proxbox exec "$ID" sh /root/ci.sh
 | `token ... lacks VM.Audit, VM.Console, Pool.Audit on /pool/proxbox` | Grant the role: `pveum acl modify /pool/proxbox --roles ProxboxUser --tokens 'USER@REALM!NAME'`. |
 | `Proxmox rejected the API token` | Check the full token ID and the secret; tokens made with `--privsep 1` need their own ACL entry. |
 | `... has N GB free, so a M GB disk does not fit` | The box storage is nearly full. Delete a box, ask for a smaller disk and grow it later, or add storage. |
-| `... is longer than 4d, the longest ttl` | Boxes cannot be kept. Use `--ttl 4d` or less; each `exec`, `push`, `pull` or `shell` starts the lease again. |
+| `... is longer than 4d, the longest ttl` or `ttl must be from 1 minute to 1d` | Boxes cannot be kept. Use a `--ttl` no longer than the node's maximum box age (`proxbox info`); each `exec`, `push`, `pull` or `shell` starts the lease again. |
 | `clone` or `snapshot`: `Permission check failed (... VM.Clone)` or `VM.Snapshot` | The service role is from before 0.7: run `proxbox init` on any node. |
 | `snapshot feature is not available` | The box's storage cannot snapshot (a directory or plain LVM). Use LVM-thin or ZFS for `--rootfs-storage`. |
 | `the datacenter firewall is off` | The admin turns it on, or runs `proxbox init --enable-firewall`. |

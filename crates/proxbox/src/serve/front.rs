@@ -180,6 +180,8 @@ struct Caller {
     token_id: String,
     pve: Pve,
     privileges: Vec<String>,
+    /// The cluster's maximum box age, for the boxes this caller reads.
+    max_age_secs: u64,
 }
 
 impl Caller {
@@ -224,7 +226,7 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Caller, A
         Err(e) if e.status() == Some(401) => return Err(unauthorised("Proxmox rejected the API token")),
         Err(e) => return Err(e.into()),
     };
-    Ok(Caller { token_id: token_id.to_owned(), pve, privileges })
+    Ok(Caller { token_id: token_id.to_owned(), pve, privileges, max_age_secs: state.settings.max_age_secs })
 }
 
 async fn version(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -284,7 +286,7 @@ async fn read_boxes(caller: &Caller, resources: impl Iterator<Item = Resource>) 
         if let Some(m) = meta_of(&config)
             && user_of(&m.owner) == user
         {
-            boxes.push(box_info(&m, vmid, &node, &config, status));
+            boxes.push(box_info(&m, vmid, &node, &config, status, caller.max_age_secs));
         }
     }
     boxes.sort_by_key(|b| b.created);
@@ -320,8 +322,16 @@ async fn info(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<
         },
         default_image: s.default_image.clone(),
         default_ttl_secs: s.default_ttl_secs,
+        max_age_secs: s.max_age_secs,
         nodes,
-        limits: LIMITS.map(str::to_owned).into(),
+        limits: LIMITS
+            .into_iter()
+            .map(str::to_owned)
+            .chain([format!(
+                "A box is deleted {} after it is made, however much it is used: make a new box for each task.",
+                crate::cli::duration_text(s.max_age_secs),
+            )])
+            .collect(),
     }))
 }
 

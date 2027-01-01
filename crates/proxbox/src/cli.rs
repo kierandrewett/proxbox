@@ -431,8 +431,9 @@ pub struct CreateArgs {
     /// Node to create the box on.
     #[arg(long)]
     node: Option<String>,
-    /// Idle time before the box is deleted, from 1m to 4d, for example 30m,
-    /// 6h or 2d. Each use of the box starts it again.
+    /// Idle time before the box is deleted, from 1m to the node's maximum
+    /// box age (1d by default), for example 30m or 6h. Each use of the box
+    /// starts it again, but never past the maximum age.
     #[arg(long, value_parser = parse_ttl)]
     ttl: Option<u64>,
     /// Removed in 0.10; kept hidden only to explain that.
@@ -471,8 +472,8 @@ fn label_map(labels: Vec<(String, String)>) -> anyhow::Result<BTreeMap<String, S
 }
 
 /// The error for `--keep`, which 0.10 removed.
-const NO_KEEP: &str = "boxes cannot be kept since proxbox 0.10; use --ttl 4d, the longest lease. \
-                       Each exec, push, pull or shell starts the lease again";
+const NO_KEEP: &str = "boxes cannot be kept since proxbox 0.10. A box is deleted after it is idle for its --ttl, \
+                       and at the node's maximum box age (1d by default) however much it is used";
 
 pub async fn create(context: Option<&str>, args: CreateArgs) -> anyhow::Result<()> {
     if args.keep {
@@ -517,6 +518,12 @@ pub async fn create(context: Option<&str>, args: CreateArgs) -> anyhow::Result<(
     ui::detail("image", &info.image);
     if let Some(until) = info.lease_until {
         ui::detail("lease", &format!("deleted after {} idle", left(until - crate::serve::worker::unix_now())));
+    }
+    if info.max_age_secs > 0 {
+        ui::detail(
+            "max age",
+            &format!("deleted {} after it was made, however much it is used", duration_text(info.max_age_secs)),
+        );
     }
     ui::next(&format!("proxbox exec {} uname -a", info.name));
     // Scripts read the ID from stdout; at a terminal the summary shows it.
@@ -583,7 +590,7 @@ pub async fn list(context: Option<&str>, json: bool, labels: Vec<(String, String
             row
         })
         .collect();
-    let mut headers = vec!["ID", "NAME", "NODE", "STATUS", "AGE", "IDLE LEFT", "IMAGE", "LABELS"];
+    let mut headers = vec!["ID", "NAME", "NODE", "STATUS", "AGE", "LEFT", "IMAGE", "LABELS"];
     if others > 0 {
         headers.push("OWNER");
     }
@@ -694,6 +701,9 @@ pub async fn info(context: Option<&str>, json: bool) -> anyhow::Result<()> {
     ui::detail("boxes", &u.boxes.to_string());
     ui::detail("in use", &format!("{} CPU · {} GB memory · {} GB disk", u.cpu, u.mem_gb, u.disk_gb));
     ui::detail("default image", &info.default_image);
+    if info.max_age_secs > 0 {
+        ui::detail("max box age", &format!("{}, however much a box is used", duration_text(info.max_age_secs)));
+    }
     let rows: Vec<Vec<Cell>> = info
         .nodes
         .iter()
@@ -752,8 +762,9 @@ pub struct CloneArgs {
     /// Copy the box as it was at this snapshot.
     #[arg(long)]
     snapshot: Option<String>,
-    /// Idle time before the new box is deleted, from 1m to 4d, for example
-    /// 30m, 6h or 2d. Each use of the box starts it again.
+    /// Idle time before the new box is deleted, from 1m to the node's
+    /// maximum box age (1d by default), for example 30m or 6h. Each use of
+    /// the box starts it again, but never past the maximum age.
     #[arg(long, value_parser = parse_ttl)]
     ttl: Option<u64>,
     /// Removed in 0.10; kept hidden only to explain that.
@@ -897,6 +908,11 @@ fn left(secs: i64) -> String {
     }
 }
 
+/// A length of time such as a ttl or the maximum box age: 30m, 6h, 1d.
+pub(crate) fn duration_text(secs: u64) -> String {
+    left(i64::try_from(secs).unwrap_or(i64::MAX))
+}
+
 /// Parses 90, 90s, 30m, 6h or 2d into seconds.
 pub(crate) fn parse_duration(input: &str) -> Result<u64, String> {
     let input = input.trim();
@@ -917,6 +933,7 @@ pub(crate) fn parse_duration(input: &str) -> Result<u64, String> {
 
 /// Parses a box lease, for `--ttl` and the MCP `ttl`: a duration from 1
 /// minute to 4 days, checked here so the user hears why before any work.
+/// The node refuses a ttl longer than its maximum box age.
 pub(crate) fn parse_ttl(input: &str) -> Result<u64, String> {
     let secs = parse_duration(input)?;
     let input = input.trim();

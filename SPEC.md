@@ -17,6 +17,8 @@ the per-token quotas and the largest-box settings; `info` reports usage only.
 removes `--keep`: every box has an idle lease of at most 4 days. 0.10.1
 refuses a ttl over 4 days in the client and explains a removed `--keep`.
 0.10.2 finds the box of a request without reading every box one by one.
+0.11.0 deletes every box at a maximum age (`max_age_secs`, 1 day by
+default), however much it is used; no lease runs past it.
 
 ## Objective
 
@@ -335,12 +337,19 @@ stateDiagram-v2
   since the last write is never reaped early. After a service restart only
   the description counts, which can be up to a minute behind.
 - The lease length is stored with the box (`ttl_secs`, default 6 hours,
-  between 1 minute and 4 days; a longer length stored by an older node counts
-  as 4 days). Boxes made by 0.1 have no such field; their length is the gap
-  between creation and their first lease end.
-- **Reaper:** every 30 seconds, each node's worker deletes its own boxes whose
-  lease expired, unless busy. It touches only containers in the
-  `proxbox` pool with the `proxbox` tag and valid metadata.
+  between 1 minute and the maximum box age; a longer length stored by an
+  older node counts as 4 days). Boxes made by 0.1 have no such field; their
+  length is the gap between creation and their first lease end.
+- **Maximum age:** a box is deleted `max_age_secs` (node setting, default 1
+  day) after `created`, even while it is busy. A lease write never moves the
+  lease end past that time, and `BoxInfo.lease_until` shows the earlier of
+  the two. A create or clone whose ttl is longer than the maximum age is
+  refused. Boxes are for one task; the maximum age stops a box that is used
+  every day from living for weeks.
+- **Reaper:** every 30 seconds, each node's worker deletes its own boxes
+  that reached the maximum age, and those whose lease expired unless busy.
+  It touches only containers in the `proxbox` pool with the `proxbox` tag and
+  valid metadata.
 - **Sweep** deletes every box owned by the caller's token and nothing else.
   Boxes on other nodes are deleted through their nodes.
 

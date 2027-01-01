@@ -563,8 +563,8 @@ if msg="$("$CLI" create --name "kept-$TOKEN_NAME" --keep 2>&1)"; then
     check "create --keep is refused" fail
 else
     echo "$msg" >> "$LOG"
-    echo "$msg" | grep -q "cannot be kept since proxbox 0.10; use --ttl 4d" \
-        && check "create --keep is refused with the reason and --ttl 4d" ok \
+    echo "$msg" | grep -q "cannot be kept since proxbox 0.10. A box is deleted after it is idle for its --ttl" \
+        && check "create --keep is refused with the reason and the lease rules" ok \
         || check "create --keep is refused (got: $msg)" fail
 fi
 if msg="$("$CLI" create --name "long-$TOKEN_NAME" --ttl 5d 2>&1)"; then
@@ -601,7 +601,7 @@ cat "$WORK/kept.json" >> "$LOG"
 code="$(kept_request boxes \
     '{"request_id":"long-'"$TOKEN_NAME"'","name":null,"cpu":1,"mem_gb":1,"disk_gb":4,"image":null,"node":null,"ttl_secs":432000,"keep":false}')"
 cat "$WORK/kept.json" >> "$LOG"
-[ "$code" = 400 ] && grep -q "ttl must be from 1 minute to 4 days; each use of a box starts its lease again" "$WORK/kept.json" \
+[ "$code" = 400 ] && grep -q "ttl must be from 1 minute to 1d; each use of a box starts its lease again" "$WORK/kept.json" \
     && check "the node refuses a 5-day ttl from an older client, with the limit (HTTP 400)" ok \
     || check "the node refuses a 5-day ttl from an older client (HTTP $code)" fail
 if [ -z "$S1" ]; then
@@ -614,6 +614,70 @@ else
         || check "the node refuses a clone with keep (HTTP $code)" fail
 fi
 retired remove || check "the service restarts without the retired keys" fail
+
+log "maximum box age: info reports it, a longer ttl is refused, and a box in use is deleted when it reaches it"
+INFO_AGE="$("$CLI" info --json 2>>"$LOG" | python3 -c 'import json,sys; i = json.load(sys.stdin); print(i["max_age_secs"], any("deleted 1d after it is made" in l for l in i["limits"]))')"
+[ "$INFO_AGE" = "86400 True" ] && check "info reports a maximum box age of 1 day, in max_age_secs and limits" ok \
+    || check "info reports a maximum box age of 1 day (got: $INFO_AGE)" fail
+before="$("$CLI" list --json 2>>"$LOG" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
+if msg="$("$CLI" create --name "old-$TOKEN_NAME" --ttl 2d 2>&1)"; then
+    check "create --ttl 2d is refused by the node" fail
+else
+    echo "$msg" >> "$LOG"
+    echo "$msg" | grep -q "ttl must be from 1 minute to 1d" && echo "$msg" | grep -q "a box is deleted 1d after it is made" \
+        && check "create --ttl 2d is refused, naming the 1d maximum age" ok \
+        || check "create --ttl 2d is refused (got: $msg)" fail
+fi
+after="$("$CLI" list --json 2>>"$LOG" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
+[ "$before" = "$after" ] && check "the refused create made no box" ok \
+    || check "the refused create made no box ($before boxes before, $after after)" fail
+max_age() { # set SECS | reset, then restart the service and wait for it
+    local edit="sed -i 's/^default_ttl_secs = .*/default_ttl_secs = 60/' /etc/pve/priv/proxbox/config.toml && echo 'max_age_secs = ${2:-}' >> /etc/pve/priv/proxbox/config.toml"
+    [ "$1" = reset ] && edit="sed -i 's/^default_ttl_secs = .*/default_ttl_secs = 21600/; /^max_age_secs = /d' /etc/pve/priv/proxbox/config.toml"
+    printf '%s\n' "$edit" "systemctl restart proxbox" | node
+    for _ in $(seq 1 30); do
+        curl -sk --max-time 3 "$E2E_URL/api/v1/version" >/dev/null && return 0
+        sleep 2
+    done
+    return 1
+}
+if max_age set 150; then
+    # A 1m lease, so the use at 100 s moves the lease end by more than the
+    # minute the worker waits for before it writes, and the cap shows.
+    OLD="$(new_box "old-$TOKEN_NAME" --ttl 1m)" || OLD=""
+    if [ -n "$OLD" ]; then
+        START=$(date +%s)
+        ENDS="$("$CLI" list --json | python3 -c 'import json,sys; b = next(b for b in json.load(sys.stdin) if b["id"] == sys.argv[1]); print(b["lease_until"] - b["created"], b["max_age_secs"])' "$OLD")" || ENDS=""
+        [ "$ENDS" = "60 150" ] && check "a 1m box under a 150s maximum age lists a 60s lease and max_age_secs 150" ok \
+            || check "a 1m box under a 150s maximum age (lease length and max age: $ENDS)" fail
+        "$CLI" exec "$OLD" -- sleep 400 < /dev/null >/dev/null 2>>"$LOG" &
+        OLD_EXEC=$!
+        sleep 100
+        "$CLI" exec "$OLD" -- true < /dev/null >/dev/null 2>>"$LOG" || true
+        LEFT="$("$CLI" list --json | python3 -c 'import json,sys; b = next(b for b in json.load(sys.stdin) if b["id"] == sys.argv[1]); print(b["lease_until"] - b["created"])' "$OLD")" || LEFT=""
+        [ "$LEFT" = 150 ] && check "use of the box moves its lease end only as far as the maximum age" ok \
+            || check "use of the box moves its lease end only as far as the maximum age (lease end - created: $LEFT)" fail
+        kill -0 "$OLD_EXEC" 2>/dev/null && BUSY_AT_100=yes || BUSY_AT_100=no
+        for _ in $(seq 1 30); do
+            gone "$OLD" && break
+            sleep 5
+        done
+        TOOK=$(( $(date +%s) - START ))
+        # Reaper every 30 s: the box goes between 150 and about 190 s after create.
+        if [ "$BUSY_AT_100" = yes ] && gone "$OLD" && [ "$TOOK" -le 210 ]; then
+            check "the box with an open exec was deleted at its maximum age (${TOOK}s after create, max age 150s)" ok
+        else
+            check "the box with an open exec was deleted at its maximum age (${TOOK}s after create, exec open at 100s: $BUSY_AT_100, gone: $(gone "$OLD" && echo yes || echo no))" fail
+        fi
+        kill "$OLD_EXEC" 2>/dev/null || true
+        wait "$OLD_EXEC" 2>/dev/null || true
+    else
+        check "create the maximum age box" fail
+    fi
+    max_age reset || check "the service restarts with the default maximum age" fail
+else
+    check "the service starts with max_age_secs = 150" fail
+fi
 
 log "another token of the same user: list shows its box, nothing else may touch it; sweep deletes only the caller's boxes"
 OTHER_TOKEN="${TOKEN_NAME}b"

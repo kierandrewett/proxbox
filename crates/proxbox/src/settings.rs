@@ -21,6 +21,11 @@ pub struct Settings {
     pub default_image: String,
     /// Idle lease when `create` names none.
     pub default_ttl_secs: u64,
+    /// Age at which a box is deleted, however much it is used. Left out of
+    /// the file at the default, so nodes of earlier versions, which refuse
+    /// unknown fields, can still read it.
+    #[serde(skip_serializing_if = "is_default_max_age")]
+    pub max_age_secs: u64,
     /// Host names `/mcp` accepts besides each node's own names and
     /// addresses, for example a gateway or reverse proxy in front of it.
     /// Left out of the file when empty, so nodes of earlier versions, which
@@ -44,10 +49,18 @@ impl Default for Settings {
             vnet: "proxbr0".into(),
             default_image: "docker.io/library/debian:trixie".into(),
             default_ttl_secs: 6 * 3600,
+            max_age_secs: DEFAULT_MAX_AGE_SECS,
             mcp_allowed_hosts: Vec::new(),
             mcp_disabled_tools: Vec::new(),
         }
     }
+}
+
+/// Default `max_age_secs`: a box lives for one day at most.
+pub const DEFAULT_MAX_AGE_SECS: u64 = 86_400;
+
+fn is_default_max_age(secs: &u64) -> bool {
+    *secs == DEFAULT_MAX_AGE_SECS
 }
 
 /// Keys that nodes before 0.9 wrote and this version no longer has: the
@@ -66,7 +79,18 @@ impl Settings {
                 for key in RETIRED {
                     table.remove(key);
                 }
-                toml::Value::Table(table).try_into().with_context(invalid)
+                let settings: Self = toml::Value::Table(table).try_into().with_context(invalid)?;
+                anyhow::ensure!(
+                    settings.max_age_secs >= proxbox_api::meta::MIN_TTL_SECS,
+                    "{}: max_age_secs must be at least 60",
+                    paths::CLUSTER_CONFIG
+                );
+                anyhow::ensure!(
+                    settings.default_ttl_secs <= settings.max_age_secs,
+                    "{}: default_ttl_secs must not be longer than max_age_secs",
+                    paths::CLUSTER_CONFIG
+                );
+                Ok(settings)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("cannot read {}", paths::CLUSTER_CONFIG)),
