@@ -1,6 +1,6 @@
 # Spec: proxbox
 
-Status: phases 1 to 5 are released, latest 0.10.2 (install, `init`, `login`,
+Status: phases 1 to 5 are released, latest 0.11.0 (install, `init`, `login`,
 `create`, `list`, `delete`, `exec`, `push`, `pull`, leases, reaper, `sweep`,
 firewall groups, forwarding between nodes, placement, a create lock across a
 cluster, MCP at `/mcp`, `proxbox mcp` and `proxbox mcp --listen`, `exec -t`
